@@ -1,7 +1,10 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
+import { toNodeHandler } from 'better-auth/node';
 import { connectDB } from './config/db';
+import { getAuth } from './config/auth';
+import authRoutes from './routes/authRoutes';
 import productRoutes from './routes/productRoutes';
 
 const clientUrl = process.env.CLIENT_URL;
@@ -23,17 +26,27 @@ app.use(
     credentials: true,
   })
 );
+
+// Better Auth catch-all MUST come before express.json()
+app.all('/api/auth/*splat', async (req, res) => {
+  const authInstance = await getAuth();
+  const handler = toNodeHandler(authInstance);
+  return handler(req, res);
+});
+
 app.use(express.json());
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'greenbasket-server' });
 });
 
+app.use('/api/auth', authRoutes);
 app.use('/api/products', productRoutes);
 
 async function start(): Promise<void> {
   try {
     await connectDB();
+    await getAuth(); // Warm up adapter once DB is ready
     app.listen(PORT, () => {
       console.log(`GreenBasket API running on http://localhost:${PORT}`);
     });
