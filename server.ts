@@ -6,6 +6,7 @@ import { connectDB } from './config/db';
 import { getAuth } from './config/auth';
 import authRoutes from './routes/authRoutes';
 import productRoutes from './routes/productRoutes';
+import orderRoutes from './routes/orderRoutes';
 
 const clientUrl = process.env.CLIENT_URL;
 if (!clientUrl) {
@@ -42,6 +43,7 @@ app.get('/health', (_req, res) => {
 
 app.use('/api/auth', authRoutes);
 app.use('/api/products', productRoutes);
+app.use('/api/orders', orderRoutes);
 
 async function start(): Promise<void> {
   try {
