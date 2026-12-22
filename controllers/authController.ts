@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { fromNodeHeaders } from "better-auth/node";
 import { getAuth } from "../config/auth";
 import { User, UserRole } from "../models/User";
+import mongoose from "mongoose";
 
 function normalizeRole(input?: string): UserRole {
   const val = (input || "").toLowerCase();
@@ -203,5 +204,90 @@ export async function logoutUser(req: Request, res: Response) {
     return res.status(200).json({ success: true, message: "Signed out." });
   } catch {
     return res.status(200).json({ success: true, message: "Signed out." });
+  }
+}
+
+
+// Add to controllers/authController.ts
+
+export async function getUserProfileById(req: Request, res: Response) {
+  try {
+    const { id } = req.params;
+    const query = mongoose.Types.ObjectId.isValid(id)
+      ? { $or: [{ _id: id }, { authUserId: id }] }
+      : { authUserId: id };
+
+    const profile = await User.findOne(query).lean();
+    if (!profile) {
+      return res.status(404).json({ success: false, message: "User not found." });
+    }
+
+    return res.status(200).json({
+      success: true,
+      user: {
+        id: String(profile._id),
+        authUserId: profile.authUserId || "",
+        name: profile.name,
+        email: profile.email,
+        photoUrl: profile.photoUrl || "",
+        role: profile.role,
+        storeName: profile.storeName || "",
+        isActive: profile.isActive,
+      },
+    });
+  } catch {
+    return res.status(400).json({ success: false, message: "Invalid user identifier." });
+  }
+}
+
+export async function updateUserProfile(req: Request, res: Response) {
+  try {
+    const api = await getAuthApi();
+    const session = await api.getSession({
+      headers: fromNodeHeaders(req.headers),
+    });
+
+    if (!session?.user?.email) {
+      return res.status(401).json({ success: false, message: "Unauthorized." });
+    }
+
+    const { name, photoUrl, image } = req.body || {};
+    const nextPhotoUrl = typeof photoUrl === "string" ? photoUrl.trim() : typeof image === "string" ? image.trim() : undefined;
+
+    const updates: Record<string, unknown> = {};
+    if (typeof name === "string" && name.trim()) {
+      updates.name = name.trim();
+    }
+    if (nextPhotoUrl !== undefined) {
+      updates.photoUrl = nextPhotoUrl;
+    }
+
+    const email = session.user.email.toLowerCase();
+    const updated = await User.findOneAndUpdate(
+      { email },
+      { $set: updates },
+      { new: true }
+    ).lean();
+
+    if (!updated) {
+      return res.status(404).json({ success: false, message: "Profile not found." });
+    }
+
+    return res.status(200).json({
+      success: true,
+      user: {
+        id: String(updated._id),
+        authUserId: updated.authUserId || session.user.id,
+        name: updated.name,
+        email: updated.email,
+        photoUrl: updated.photoUrl || "",
+        role: updated.role,
+        storeName: updated.storeName || "",
+        isActive: updated.isActive,
+      },
+    });
+  } catch (err) {
+    console.error("UPDATE_PROFILE_ERROR:", err);
+    return res.status(500).json({ success: false, message: "Failed to update profile." });
   }
 }
