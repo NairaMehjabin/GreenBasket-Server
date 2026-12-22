@@ -6,6 +6,7 @@ import {
   getOrders,
   getOrderById,
   cancelOrder,
+  completeOrderDelivery,
   deleteOrder,
   clearFinishedOrders,
   updateOrderStatus,
@@ -21,6 +22,7 @@ router.delete('/clear-finished', clearFinishedOrders);
 router.get('/:id', getOrderById);
 router.delete('/:id', deleteOrder);
 router.patch('/:id/cancel', cancelOrder);
+router.patch('/:id/complete', completeOrderDelivery);
 router.patch('/:id/status', updateOrderStatus);
 
 export default router;

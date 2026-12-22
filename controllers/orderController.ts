@@ -479,3 +479,44 @@ export async function clearFinishedOrders(req: Request, res: Response): Promise<
     res.status(500).json({ success: false, message: 'Failed to clear finished orders.' });
   }
 }
+
+
+// PATCH /api/orders/:id/complete (owner or staff when tracker reaches 100%)
+export async function completeOrderDelivery(req: Request, res: Response): Promise<void> {
+  try {
+    const sessionUser = await getSessionUser(req);
+    if (!sessionUser) {
+      res.status(401).json({ success: false, message: 'Authentication required.' });
+      return;
+    }
+
+    const idOrCode = req.params.id;
+    const order = /^[a-f\d]{24}$/i.test(idOrCode)
+      ? await Order.findById(idOrCode)
+      : await Order.findOne({ orderId: idOrCode });
+
+    if (!order) {
+      res.status(404).json({ success: false, message: 'Order not found.' });
+      return;
+    }
+
+    if (!canAccessOrder(order, sessionUser)) {
+      res.status(403).json({ success: false, message: 'Forbidden.' });
+      return;
+    }
+
+    if (order.orderStatus === 'cancelled') {
+      res.status(400).json({ success: false, message: 'Cancelled orders cannot be delivered.' });
+      return;
+    }
+
+    order.orderStatus = 'delivered';
+    order.riderProgress = 100;
+    await order.save();
+
+    res.json({ success: true, order });
+  } catch (err) {
+    console.error('completeOrderDelivery error:', err);
+    res.status(400).json({ success: false, message: 'Could not mark order as delivered.' });
+  }
+}
