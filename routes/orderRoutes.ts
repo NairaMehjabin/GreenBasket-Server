@@ -6,6 +6,8 @@ import {
   getOrders,
   getOrderById,
   cancelOrder,
+  deleteOrder,
+  clearFinishedOrders,
   updateOrderStatus,
 } from '../controllers/orderController';
 
@@ -15,7 +17,9 @@ router.post('/', createOrder);
 router.get('/', getOrders);
 router.get('/mine', getMyOrders);
 router.get('/user/:email', getOrdersByUserEmail);
+router.delete('/clear-finished', clearFinishedOrders);
 router.get('/:id', getOrderById);
+router.delete('/:id', deleteOrder);
 router.patch('/:id/cancel', cancelOrder);
 router.patch('/:id/status', updateOrderStatus);
 

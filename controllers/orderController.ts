@@ -1,7 +1,9 @@
 import { Request, Response } from 'express';
 import crypto from 'crypto';
+import mongoose from 'mongoose';
 import { fromNodeHeaders } from 'better-auth/node';
 import { Order, type OrderStatus } from '../models/Order';
+import { Product } from '../models/Product';
 import { getAuth } from '../config/auth';
 
 interface SessionUser {
@@ -9,6 +11,16 @@ interface SessionUser {
   email: string;
   name?: string;
   role?: string;
+}
+
+interface OrderLineItem {
+  productId?: string;
+  name: string;
+  storeName?: string;
+  unit?: string;
+  price: number;
+  qty: number;
+  image?: string;
 }
 
 async function getSessionUser(req: Request): Promise<SessionUser | null> {
@@ -53,8 +65,55 @@ function generateOrderId(): string {
   return `GB-${stamp}-${rand}`;
 }
 
+async function decrementStockForItems(items: OrderLineItem[]): Promise<{
+  ok: boolean;
+  message?: string;
+  applied: Array<{ productId: string; qty: number }>;
+}> {
+  const applied: Array<{ productId: string; qty: number }> = [];
+
+  for (const item of items) {
+    const pid = item.productId;
+    const qty = Math.max(0, Math.floor(Number(item.qty) || 0));
+    if (!pid || qty <= 0 || !mongoose.Types.ObjectId.isValid(pid)) continue;
+
+    const updated = await Product.findOneAndUpdate(
+      { _id: pid, stock: { $gte: qty } },
+      { $inc: { stock: -qty } },
+      { new: true }
+    );
+
+    if (!updated) {
+      for (const prev of applied) {
+        await Product.findByIdAndUpdate(prev.productId, { $inc: { stock: prev.qty } });
+      }
+      return {
+        ok: false,
+        message: `Insufficient stock for ${item.name || 'an item in your basket'}.`,
+        applied: [],
+      };
+    }
+
+    applied.push({ productId: pid, qty });
+  }
+
+  return { ok: true, applied };
+}
+
+async function restoreStockForItems(items: OrderLineItem[]): Promise<void> {
+  for (const item of items) {
+    const pid = item.productId;
+    const qty = Math.max(0, Math.floor(Number(item.qty) || 0));
+    if (!pid || qty <= 0 || !mongoose.Types.ObjectId.isValid(pid)) continue;
+
+    await Product.findByIdAndUpdate(pid, { $inc: { stock: qty } });
+  }
+}
+
 // POST /api/orders
 export async function createOrder(req: Request, res: Response): Promise<void> {
+  let appliedStock: Array<{ productId: string; qty: number }> = [];
+
   try {
     const sessionUser = await getSessionUser(req);
     if (!sessionUser) {
@@ -71,7 +130,16 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
       address,
       destination,
       storeName,
-    } = req.body;
+    } = req.body as {
+      items?: OrderLineItem[];
+      subtotal?: number;
+      deliveryFee?: number;
+      total?: number;
+      paymentMethod?: string;
+      address?: string;
+      destination?: [number, number];
+      storeName?: string;
+    };
 
     if (!Array.isArray(items) || items.length === 0) {
       res.status(400).json({ success: false, message: 'Cart items are required.' });
@@ -83,14 +151,20 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
       return;
     }
 
+    const stockResult = await decrementStockForItems(items);
+    if (!stockResult.ok) {
+      res.status(409).json({
+        success: false,
+        message: stockResult.message || 'Insufficient stock for one or more items.',
+      });
+      return;
+    }
+    appliedStock = stockResult.applied;
+
     const computedSubtotal =
       typeof subtotal === 'number' && subtotal >= 0
         ? subtotal
-        : items.reduce(
-            (sum: number, i: { price?: number; qty?: number }) =>
-              sum + (i.price || 0) * (i.qty || 1),
-            0
-          );
+        : items.reduce((sum, i) => sum + (i.price || 0) * (i.qty || 1), 0);
 
     const computedTotal =
       typeof total === 'number' && total >= 0 ? total : computedSubtotal + Number(deliveryFee || 0);
@@ -112,10 +186,15 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
       riderProgress: STATUS_PROGRESS_MAP.pending,
       address: String(address).trim(),
       destination: [Number(destination[0]), Number(destination[1])],
+      stockDeducted: appliedStock.length > 0,
+      stockRestored: false,
     });
 
     res.status(201).json({ success: true, order });
   } catch (err) {
+    for (const prev of appliedStock) {
+      await Product.findByIdAndUpdate(prev.productId, { $inc: { stock: prev.qty } }).catch(() => {});
+    }
     console.error('createOrder error:', err);
     res.status(500).json({ success: false, message: 'Failed to create order.' });
   }
@@ -255,6 +334,17 @@ export async function cancelOrder(req: Request, res: Response): Promise<void> {
       return;
     }
 
+    const doc = order as unknown as {
+      items?: OrderLineItem[];
+      stockDeducted?: boolean;
+      stockRestored?: boolean;
+    };
+
+    if (doc.stockDeducted !== false && !doc.stockRestored) {
+      await restoreStockForItems(doc.items || []);
+      doc.stockRestored = true;
+    }
+
     order.orderStatus = 'cancelled';
     order.riderProgress = 0;
     await order.save();
@@ -296,6 +386,17 @@ export async function updateOrderStatus(req: Request, res: Response): Promise<vo
       return;
     }
 
+    const doc = order as unknown as {
+      items?: OrderLineItem[];
+      stockDeducted?: boolean;
+      stockRestored?: boolean;
+    };
+
+    if (nextStatus === 'cancelled' && doc.stockDeducted !== false && !doc.stockRestored) {
+      await restoreStockForItems(doc.items || []);
+      doc.stockRestored = true;
+    }
+
     order.orderStatus = nextStatus;
     order.riderProgress =
       typeof req.body.riderProgress === 'number'
@@ -307,5 +408,74 @@ export async function updateOrderStatus(req: Request, res: Response): Promise<vo
   } catch (err) {
     console.error('updateOrderStatus error:', err);
     res.status(400).json({ success: false, message: 'Failed to update order status.' });
+  }
+}
+
+// DELETE /api/orders/:id (only delivered or cancelled orders)
+export async function deleteOrder(req: Request, res: Response): Promise<void> {
+  try {
+    const sessionUser = await getSessionUser(req);
+    if (!sessionUser) {
+      res.status(401).json({ success: false, message: 'Authentication required.' });
+      return;
+    }
+
+    const idOrCode = req.params.id;
+    const order = /^[a-f\d]{24}$/i.test(idOrCode)
+      ? await Order.findById(idOrCode)
+      : await Order.findOne({ orderId: idOrCode });
+
+    if (!order) {
+      res.status(404).json({ success: false, message: 'Order not found.' });
+      return;
+    }
+
+    if (!canAccessOrder(order, sessionUser)) {
+      res.status(403).json({ success: false, message: 'Forbidden.' });
+      return;
+    }
+
+    if (order.orderStatus !== 'delivered' && order.orderStatus !== 'cancelled') {
+      res.status(400).json({
+        success: false,
+        message: 'Only delivered or cancelled orders can be deleted.',
+      });
+      return;
+    }
+
+    await Order.deleteOne({ _id: order._id });
+    res.json({ success: true, deletedOrderId: order.orderId });
+  } catch (err) {
+    console.error('deleteOrder error:', err);
+    res.status(400).json({ success: false, message: 'Could not delete order.' });
+  }
+}
+
+// DELETE /api/orders/clear-finished (bulk-deletes caller's delivered/cancelled orders only)
+export async function clearFinishedOrders(req: Request, res: Response): Promise<void> {
+  try {
+    const sessionUser = await getSessionUser(req);
+    if (!sessionUser) {
+      res.status(401).json({ success: false, message: 'Authentication required.' });
+      return;
+    }
+
+    const ownerClause =
+      isStaff(sessionUser) && req.query.all === 'true'
+        ? {}
+        : { $or: [{ userId: sessionUser.id }, { userEmail: sessionUser.email }] };
+
+    const result = await Order.deleteMany({
+      ...ownerClause,
+      orderStatus: { $in: ['delivered', 'cancelled'] },
+    });
+
+    res.json({
+      success: true,
+      deletedCount: result.deletedCount ?? 0,
+    });
+  } catch (err) {
+    console.error('clearFinishedOrders error:', err);
+    res.status(500).json({ success: false, message: 'Failed to clear finished orders.' });
   }
 }
