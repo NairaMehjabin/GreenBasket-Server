@@ -5,6 +5,7 @@ import { fromNodeHeaders } from 'better-auth/node';
 import { Order, type OrderStatus, type PaymentMethod } from '../models/Order';
 import { Transaction } from '../models/Transaction';
 import { Product } from '../models/Product';
+import { refundOrderPayment } from '../services/refundService';
 import { getAuth } from '../config/auth';
 
 interface SessionUser {
@@ -52,6 +53,8 @@ function canAccessOrder(order: { userId: string; userEmail: string }, user: Sess
 
 const STATUS_PROGRESS_MAP: Record<OrderStatus, number> = {
   pending: 5,
+  approved: 20,
+  disapproved: 0,
   confirmed: 20,
   preparing: 40,
   ready_for_delivery: 55,
@@ -123,7 +126,6 @@ async function markCodTransactionPaidOnDelivery(orderId: string): Promise<void> 
 }
 
 async function cancelUnpaidTransactionOnOrderCancel(orderId: string): Promise<void> {
-  // Never overwrite a paid Stripe transaction on order cancellation
   await Transaction.findOneAndUpdate(
     { orderId, status: { $nin: ['paid', 'refunded'] } },
     { $set: { status: 'cancelled' } }
@@ -211,6 +213,7 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
       total: computedTotal,
       paymentMethod: normalizedMethod,
       paymentStatus: 'unpaid',
+      approvalStatus: 'pending',
       transactionId: txnCode,
       orderStatus: 'pending',
       riderName: 'Sohel',
@@ -221,7 +224,6 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
       stockRestored: false,
     });
 
-    // Record transaction as pending: COD only counts as paid on delivery; Stripe counts on webhook
     await Transaction.create({
       transactionId: txnCode,
       orderId: order.orderId,
@@ -267,7 +269,7 @@ export async function getMyOrders(req: Request, res: Response): Promise<void> {
   }
 }
 
-// GET /api/orders/user/:email (owner or staff only)
+// GET /api/orders/user/:email
 export async function getOrdersByUserEmail(req: Request, res: Response): Promise<void> {
   try {
     const sessionUser = await getSessionUser(req);
@@ -290,7 +292,7 @@ export async function getOrdersByUserEmail(req: Request, res: Response): Promise
   }
 }
 
-// GET /api/orders (supports ?userId= scoped to caller unless staff)
+// GET /api/orders
 export async function getOrders(req: Request, res: Response): Promise<void> {
   try {
     const sessionUser = await getSessionUser(req);
@@ -321,7 +323,7 @@ export async function getOrders(req: Request, res: Response): Promise<void> {
   }
 }
 
-// GET /api/orders/:id (matches Mongo _id or orderId, strictly scoped)
+// GET /api/orders/:id
 export async function getOrderById(req: Request, res: Response): Promise<void> {
   try {
     const sessionUser = await getSessionUser(req);
@@ -429,6 +431,26 @@ export async function updateOrderStatus(req: Request, res: Response): Promise<vo
       return;
     }
 
+    if (nextStatus === 'approved' || nextStatus === 'confirmed') {
+      order.approvalStatus = 'approved';
+      order.rejectionReason = undefined;
+    }
+
+    if (nextStatus === 'disapproved') {
+      order.approvalStatus = 'disapproved';
+      order.rejectionReason =
+        typeof req.body.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim()
+          : 'Disapproved by manager';
+
+      const refundResult = await refundOrderPayment(order.orderId, order.rejectionReason);
+      order.orderStatus = 'disapproved';
+      order.riderProgress = 0;
+      await order.save();
+      res.json({ success: true, order, refund: refundResult });
+      return;
+    }
+
     if (nextStatus === 'cancelled') {
       if (order.stockDeducted !== false && !order.stockRestored) {
         await restoreStockForItems(order.items || []);
@@ -456,7 +478,7 @@ export async function updateOrderStatus(req: Request, res: Response): Promise<vo
   }
 }
 
-// DELETE /api/orders/:id (only delivered or cancelled orders)
+// DELETE /api/orders/:id
 export async function deleteOrder(req: Request, res: Response): Promise<void> {
   try {
     const sessionUser = await getSessionUser(req);
@@ -480,10 +502,14 @@ export async function deleteOrder(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    if (order.orderStatus !== 'delivered' && order.orderStatus !== 'cancelled') {
+    if (
+      order.orderStatus !== 'delivered' &&
+      order.orderStatus !== 'cancelled' &&
+      order.orderStatus !== 'disapproved'
+    ) {
       res.status(400).json({
         success: false,
-        message: 'Only delivered or cancelled orders can be deleted.',
+        message: 'Only delivered, cancelled, or disapproved orders can be deleted.',
       });
       return;
     }
@@ -496,7 +522,7 @@ export async function deleteOrder(req: Request, res: Response): Promise<void> {
   }
 }
 
-// DELETE /api/orders/clear-finished (bulk-deletes caller's delivered/cancelled orders only)
+// DELETE /api/orders/clear-finished
 export async function clearFinishedOrders(req: Request, res: Response): Promise<void> {
   try {
     const sessionUser = await getSessionUser(req);
@@ -512,7 +538,7 @@ export async function clearFinishedOrders(req: Request, res: Response): Promise<
 
     const result = await Order.deleteMany({
       ...ownerClause,
-      orderStatus: { $in: ['delivered', 'cancelled'] },
+      orderStatus: { $in: ['delivered', 'cancelled', 'disapproved'] },
     });
 
     res.json({
@@ -525,7 +551,7 @@ export async function clearFinishedOrders(req: Request, res: Response): Promise<
   }
 }
 
-// PATCH /api/orders/:id/complete (owner or staff when tracker reaches 100%)
+// PATCH /api/orders/:id/complete
 export async function completeOrderDelivery(req: Request, res: Response): Promise<void> {
   try {
     const sessionUser = await getSessionUser(req);
@@ -549,8 +575,8 @@ export async function completeOrderDelivery(req: Request, res: Response): Promis
       return;
     }
 
-    if (order.orderStatus === 'cancelled') {
-      res.status(400).json({ success: false, message: 'Cancelled orders cannot be delivered.' });
+    if (order.orderStatus === 'cancelled' || order.orderStatus === 'disapproved') {
+      res.status(400).json({ success: false, message: 'Inactive orders cannot be delivered.' });
       return;
     }
 

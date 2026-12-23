@@ -1,13 +1,20 @@
 import { Request, Response } from 'express';
-import crypto from 'crypto';
 import Stripe from 'stripe';
 import { fromNodeHeaders } from 'better-auth/node';
 import { Transaction } from '../models/Transaction';
 import { Order } from '../models/Order';
 import { getAuth } from '../config/auth';
+import { refundOrderPayment } from '../services/refundService';
+
+export { refundOrderPayment };
 
 const stripeSecret = process.env.STRIPE_SECRET_KEY || '';
+const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET || '';
 const stripe = stripeSecret ? new Stripe(stripeSecret) : null;
+const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:3000')
+  .split(',')[0]
+  .trim()
+  .replace(/\/+$/, '');
 
 async function getSessionUser(req: Request) {
   const auth = await getAuth();
@@ -22,7 +29,11 @@ async function getSessionUser(req: Request) {
   };
 }
 
-// GET /api/transactions (Admin only, supports ?status= & ?method= & ?q=)
+function isStaff(role: string) {
+  return role === 'admin' || role === 'manager' || role === 'store_manager';
+}
+
+// GET /api/transactions (Admin only)
 export async function getTransactions(req: Request, res: Response): Promise<void> {
   try {
     const user = await getSessionUser(req);
@@ -36,15 +47,22 @@ export async function getTransactions(req: Request, res: Response): Promise<void
     }
 
     const filter: Record<string, unknown> = {};
-    const status = typeof req.query.status === 'string' ? req.query.status.toLowerCase().trim() : '';
-    const method = typeof req.query.method === 'string' ? req.query.method.toLowerCase().trim() : '';
+    const status =
+      typeof req.query.status === 'string' ? req.query.status.toLowerCase().trim() : '';
+    const method =
+      typeof req.query.method === 'string' ? req.query.method.toLowerCase().trim() : '';
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
 
     if (status && status !== 'all') filter.status = status;
     if (method && method !== 'all') filter.paymentMethod = method;
     if (q) {
       const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      filter.$or = [{ transactionId: rx }, { orderId: rx }, { customerEmail: rx }, { customerName: rx }];
+      filter.$or = [
+        { transactionId: rx },
+        { orderId: rx },
+        { customerEmail: rx },
+        { customerName: rx },
+      ];
     }
 
     const transactions = await Transaction.find(filter).sort({ createdAt: -1 }).lean();
@@ -60,11 +78,19 @@ export async function getTransactions(req: Request, res: Response): Promise<void
           codPendingAmount: {
             $sum: {
               $cond: [
-                { $and: [{ $eq: ['$paymentMethod', 'cod'] }, { $eq: ['$status', 'pending'] }] },
+                {
+                  $and: [
+                    { $eq: ['$paymentMethod', 'cod'] },
+                    { $eq: ['$status', 'pending'] },
+                  ],
+                },
                 '$amount',
                 0,
               ],
             },
+          },
+          refundedAmount: {
+            $sum: { $cond: [{ $eq: ['$status', 'refunded'] }, '$amount', 0] },
           },
         },
       },
@@ -73,11 +99,53 @@ export async function getTransactions(req: Request, res: Response): Promise<void
     res.json({
       success: true,
       transactions,
-      summary: summaryAgg[0] || { totalCount: 0, paidRevenue: 0, codPendingAmount: 0 },
+      summary: summaryAgg[0] || {
+        totalCount: 0,
+        paidRevenue: 0,
+        codPendingAmount: 0,
+        refundedAmount: 0,
+      },
     });
   } catch (err) {
     console.error('getTransactions error:', err);
     res.status(500).json({ success: false, message: 'Failed to load transactions.' });
+  }
+}
+
+// GET /api/transactions/mine
+export async function getMyTransactions(req: Request, res: Response): Promise<void> {
+  try {
+    const user = await getSessionUser(req);
+    if (!user) {
+      res.status(401).json({ success: false, message: 'Authentication required.' });
+      return;
+    }
+
+    const status =
+      typeof req.query.status === 'string' ? req.query.status.toLowerCase().trim() : '';
+    const filter: Record<string, unknown> = {
+      $or: [{ userId: user.id }, { customerEmail: user.email }],
+    };
+    if (status && status !== 'all') {
+      filter.status = status;
+    }
+
+    const transactions = await Transaction.find(filter).sort({ createdAt: -1 }).lean();
+    const refunds = transactions.filter((t) => t.status === 'refunded');
+
+    res.json({
+      success: true,
+      transactions,
+      refunds,
+      summary: {
+        totalCount: transactions.length,
+        refundCount: refunds.length,
+        refundedAmount: refunds.reduce((sum, r) => sum + Number(r.amount || 0), 0),
+      },
+    });
+  } catch (err) {
+    console.error('getMyTransactions error:', err);
+    res.status(500).json({ success: false, message: 'Failed to load your transactions.' });
   }
 }
 
@@ -107,78 +175,46 @@ export async function createStripeCheckoutSession(req: Request, res: Response): 
       return;
     }
 
-    const isOwner = order.userId === user.id || order.userEmail === user.email;
-    if (!isOwner && user.role !== 'admin') {
+    if (order.userId !== user.id && order.userEmail !== user.email) {
       res.status(403).json({ success: false, message: 'Forbidden.' });
       return;
     }
 
-    const clientUrl = (process.env.CLIENT_URL || 'http://localhost:3000').split(',')[0].trim();
-    const amountInMinorUnits = Math.max(50, Math.round(Number(order.total || 0) * 100));
-
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
-      customer_email: order.userEmail || user.email,
+      customer_email: order.userEmail,
       line_items: [
         {
           price_data: {
             currency: 'bdt',
-            product_data: {
-              name: `GreenBasket Order ${order.orderId}`,
-              description: order.storeName || 'GreenBasket Flagship',
-            },
-            unit_amount: amountInMinorUnits,
+            product_data: { name: `GreenBasket Order ${order.orderId}` },
+            unit_amount: Math.max(50, Math.round(Number(order.total || 0) * 100)),
           },
           quantity: 1,
         },
       ],
-      metadata: {
-        orderId: order.orderId,
-        userId: user.id,
-      },
-      success_url: `${clientUrl}/orders?payment=success&orderId=${encodeURIComponent(order.orderId)}`,
-      cancel_url: `${clientUrl}/orders?payment=cancelled&orderId=${encodeURIComponent(order.orderId)}`,
+      metadata: { orderId: order.orderId },
+      success_url: `${CLIENT_URL}/orders?payment=success&orderId=${encodeURIComponent(order.orderId)}&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${CLIENT_URL}/orders?payment=cancelled&orderId=${encodeURIComponent(order.orderId)}`,
     });
 
-    const txnId = `TXN-STR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-
-    await Transaction.findOneAndUpdate(
-      { orderId: order.orderId, paymentMethod: 'stripe' },
-      {
-        $setOnInsert: {
-          transactionId: txnId,
-          orderId: order.orderId,
-          orderObjectId: order._id,
-          userId: order.userId,
-          customerEmail: order.userEmail,
-          customerName: order.userName,
-          storeName: order.storeName || 'GreenBasket Flagship',
-          paymentMethod: 'stripe',
-          amount: order.total,
-          deliveryFee: order.deliveryFee,
-          currency: 'bdt',
-        },
-        $set: {
-          status: 'pending',
-          stripeSessionId: session.id,
-        },
-      },
-      { upsert: true, new: true }
-    );
-
-    order.paymentMethod = 'stripe';
-    order.transactionId = txnId;
     order.stripeSessionId = session.id;
     await order.save();
 
-    res.json({ success: true, checkoutUrl: session.url, sessionId: session.id, transactionId: txnId });
+    await Transaction.findOneAndUpdate(
+      { orderId: order.orderId },
+      { $set: { stripeSessionId: session.id, paymentMethod: 'stripe' } },
+      { upsert: false }
+    );
+
+    res.json({ success: true, checkoutUrl: session.url, sessionId: session.id });
   } catch (err) {
     console.error('createStripeCheckoutSession error:', err);
     res.status(500).json({ success: false, message: 'Failed to create Stripe checkout session.' });
   }
 }
 
-// GET /api/transactions/stripe/verify?orderId=...
+// GET /api/transactions/stripe/verify
 export async function verifyStripeSession(req: Request, res: Response): Promise<void> {
   try {
     if (!stripe) {
@@ -192,128 +228,163 @@ export async function verifyStripeSession(req: Request, res: Response): Promise<
       return;
     }
 
-    const orderId = typeof req.query.orderId === 'string' ? req.query.orderId.trim() : '';
-    if (!orderId) {
-      res.status(400).json({ success: false, message: 'orderId is required.' });
-      return;
-    }
+    const orderId = typeof req.query.orderId === 'string' ? req.query.orderId : '';
+    const sessionIdParam = typeof req.query.session_id === 'string' ? req.query.session_id : '';
 
-    const order = await Order.findOne({ orderId });
+    const order = orderId
+      ? await Order.findOne({ orderId })
+      : sessionIdParam
+        ? await Order.findOne({ stripeSessionId: sessionIdParam })
+        : null;
+
     if (!order) {
       res.status(404).json({ success: false, message: 'Order not found.' });
       return;
     }
 
-    const isOwner = order.userId === user.id || order.userEmail === user.email;
-    if (!isOwner && user.role !== 'admin') {
+    if (!isStaff(user.role) && order.userId !== user.id && order.userEmail !== user.email) {
       res.status(403).json({ success: false, message: 'Forbidden.' });
       return;
     }
 
-    const txn = await Transaction.findOne({ orderId: order.orderId, paymentMethod: 'stripe' });
-    const sessionId = order.stripeSessionId || txn?.stripeSessionId;
+    const sessionId = sessionIdParam || order.stripeSessionId;
     if (!sessionId) {
-      res.json({ success: true, status: txn?.status || order.paymentStatus });
+      res.status(400).json({ success: false, message: 'No Stripe session found for order.' });
       return;
     }
 
     const session = await stripe.checkout.sessions.retrieve(sessionId);
+    const paymentIntentId =
+      typeof session.payment_intent === 'string' ? session.payment_intent : undefined;
+
     if (session.payment_status === 'paid') {
-      const paymentIntentId =
-        typeof session.payment_intent === 'string' ? session.payment_intent : undefined;
+      order.paymentStatus = 'paid';
+      await order.save();
 
       await Transaction.findOneAndUpdate(
-        { orderId: order.orderId, paymentMethod: 'stripe' },
-        {
-          $set: {
-            status: 'paid',
-            paidAt: txn?.paidAt || new Date(),
-            ...(paymentIntentId ? { stripePaymentIntentId: paymentIntentId } : {}),
-          },
-        }
-      );
-
-      await Order.findOneAndUpdate(
         { orderId: order.orderId },
         {
           $set: {
-            paymentStatus: 'paid',
-            ...(paymentIntentId ? { transactionId: paymentIntentId } : {}),
+            status: 'paid',
+            stripeSessionId: session.id,
+            ...(paymentIntentId ? { stripePaymentIntentId: paymentIntentId } : {}),
+            paidAt: new Date(),
           },
         }
       );
 
-      res.json({ success: true, status: 'paid' });
+      res.json({ success: true, status: 'paid', orderId: order.orderId });
       return;
     }
 
-    res.json({ success: true, status: txn?.status || order.paymentStatus });
+    res.json({
+      success: true,
+      status: session.payment_status || 'pending',
+      orderId: order.orderId,
+    });
   } catch (err) {
     console.error('verifyStripeSession error:', err);
     res.status(500).json({ success: false, message: 'Failed to verify Stripe session.' });
   }
 }
 
-// POST /api/transactions/stripe/webhook (mounted with express.raw in server.ts)
+// POST /api/transactions/stripe/webhook
 export async function handleStripeWebhook(req: Request, res: Response): Promise<void> {
   if (!stripe) {
-    res.status(500).send('Stripe not configured');
+    res.status(500).json({ received: false, message: 'Stripe is not configured.' });
     return;
   }
 
-  const sig = req.headers['stripe-signature'];
-  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET || '';
   let event: Stripe.Event;
 
   try {
-    event = webhookSecret
-      ? stripe.webhooks.constructEvent(req.body as Buffer, String(sig || ''), webhookSecret)
-      : (JSON.parse((req.body as Buffer).toString('utf8')) as Stripe.Event);
+    const signature = req.headers['stripe-signature'];
+    if (stripeWebhookSecret && typeof signature === 'string') {
+      event = stripe.webhooks.constructEvent(req.body as Buffer, signature, stripeWebhookSecret);
+    } else {
+      const raw = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : JSON.stringify(req.body);
+      event = JSON.parse(raw) as Stripe.Event;
+    }
   } catch (err) {
     console.error('Stripe webhook signature error:', err);
-    res.status(400).send('Webhook Error');
+    res.status(400).json({ received: false, message: 'Invalid webhook payload.' });
     return;
   }
 
-  if (event.type === 'checkout.session.completed') {
-    const session = event.data.object as Stripe.Checkout.Session;
-    const orderId = session.metadata?.orderId;
-    const paymentIntentId =
-      typeof session.payment_intent === 'string' ? session.payment_intent : undefined;
+  try {
+    if (event.type === 'checkout.session.completed') {
+      const session = event.data.object as Stripe.Checkout.Session;
+      const orderId = session.metadata?.orderId;
+      const paymentIntentId =
+        typeof session.payment_intent === 'string' ? session.payment_intent : undefined;
 
-    if (orderId) {
-      await Transaction.findOneAndUpdate(
-        { $or: [{ stripeSessionId: session.id }, { orderId }] },
-        {
-          $set: {
-            status: 'paid',
-            paidAt: new Date(),
-            ...(paymentIntentId ? { stripePaymentIntentId: paymentIntentId } : {}),
-          },
+      if (orderId && session.payment_status === 'paid') {
+        await Order.findOneAndUpdate(
+          { orderId },
+          { $set: { paymentStatus: 'paid', stripeSessionId: session.id } }
+        );
+        await Transaction.findOneAndUpdate(
+          { orderId },
+          {
+            $set: {
+              status: 'paid',
+              stripeSessionId: session.id,
+              ...(paymentIntentId ? { stripePaymentIntentId: paymentIntentId } : {}),
+              paidAt: new Date(),
+            },
+          }
+        );
+      }
+    } else if (event.type === 'charge.refunded') {
+      const charge = event.data.object as Stripe.Charge;
+      const paymentIntentId =
+        typeof charge.payment_intent === 'string' ? charge.payment_intent : undefined;
+      if (paymentIntentId) {
+        const txn = await Transaction.findOneAndUpdate(
+          { stripePaymentIntentId: paymentIntentId },
+          { $set: { status: 'refunded' } }
+        );
+        if (txn?.orderId) {
+          await Order.findOneAndUpdate(
+            { orderId: txn.orderId },
+            { $set: { paymentStatus: 'refunded', refundedAt: new Date() } }
+          );
         }
-      );
+      }
+    }
 
-      await Order.findOneAndUpdate(
-        { orderId },
-        {
-          $set: {
-            paymentStatus: 'paid',
-            ...(paymentIntentId ? { transactionId: paymentIntentId } : {}),
-          },
-        }
-      );
-    }
-  } else if (event.type === 'checkout.session.expired') {
-    const session = event.data.object as Stripe.Checkout.Session;
-    const orderId = session.metadata?.orderId;
-    if (orderId) {
-      await Transaction.findOneAndUpdate(
-        { $or: [{ stripeSessionId: session.id }, { orderId }] },
-        { $set: { status: 'failed' } }
-      );
-      await Order.findOneAndUpdate({ orderId }, { $set: { paymentStatus: 'failed' } });
-    }
+    res.json({ received: true });
+  } catch (err) {
+    console.error('Stripe webhook handler error:', err);
+    res.status(500).json({ received: false });
   }
+}
 
-  res.json({ received: true });
+// POST /api/transactions/:orderId/refund
+export async function refundOrderTransaction(req: Request, res: Response): Promise<void> {
+  try {
+    const user = await getSessionUser(req);
+    if (!user) {
+      res.status(401).json({ success: false, message: 'Authentication required.' });
+      return;
+    }
+    if (!isStaff(user.role)) {
+      res.status(403).json({ success: false, message: 'Manager or admin role required.' });
+      return;
+    }
+
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim()
+        : 'Refunded by manager';
+
+    const result = await refundOrderPayment(req.params.orderId, reason);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    console.error('refundOrderTransaction error:', err);
+    res.status(400).json({
+      success: false,
+      message: err instanceof Error ? err.message : 'Failed to process refund.',
+    });
+  }
 }

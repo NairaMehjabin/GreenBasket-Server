@@ -2,6 +2,8 @@ import mongoose, { Schema, Document, Model } from 'mongoose';
 
 export type OrderStatus =
   | 'pending'
+  | 'approved'
+  | 'disapproved'
   | 'confirmed'
   | 'preparing'
   | 'ready_for_delivery'
@@ -9,6 +11,7 @@ export type OrderStatus =
   | 'delivered'
   | 'cancelled';
 
+export type ApprovalStatus = 'pending' | 'approved' | 'disapproved';
 export type PaymentMethod = 'cod' | 'stripe' | 'sslcommerz';
 export type PaymentStatus = 'unpaid' | 'paid' | 'failed' | 'cancelled' | 'refunded';
 
@@ -34,6 +37,10 @@ export interface IOrder extends Document {
   total: number;
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;
+  approvalStatus: ApprovalStatus;
+  rejectionReason?: string;
+  refundId?: string;
+  refundedAt?: Date;
   transactionId?: string;
   stripeSessionId?: string;
   orderStatus: OrderStatus;
@@ -85,12 +92,23 @@ const OrderSchema = new Schema<IOrder>(
       enum: ['unpaid', 'paid', 'failed', 'cancelled', 'refunded'],
       default: 'unpaid',
     },
+    approvalStatus: {
+      type: String,
+      enum: ['pending', 'approved', 'disapproved'],
+      default: 'pending',
+      index: true,
+    },
+    rejectionReason: { type: String, trim: true },
+    refundId: { type: String },
+    refundedAt: { type: Date },
     transactionId: { type: String },
     stripeSessionId: { type: String, index: true },
     orderStatus: {
       type: String,
       enum: [
         'pending',
+        'approved',
+        'disapproved',
         'confirmed',
         'preparing',
         'ready_for_delivery',

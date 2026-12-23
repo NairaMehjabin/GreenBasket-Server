@@ -5,11 +5,13 @@ import { toNodeHandler } from 'better-auth/node';
 import { connectDB } from './config/db';
 import { getAuth } from './config/auth';
 import authRoutes from './routes/authRoutes';
+import userRoutes from './routes/userRoutes';
 import productRoutes from './routes/productRoutes';
 import cartRoutes from './routes/cartRoutes';
 import orderRoutes from './routes/orderRoutes';
 import transactionRoutes from './routes/transactionRoutes';
 import chatRoutes from './routes/chatRoutes';
+import adminRoutes from './routes/adminRoutes';
 import { handleStripeWebhook } from './controllers/transactionController';
 
 const clientUrl = process.env.CLIENT_URL;
@@ -54,11 +56,13 @@ app.get('/health', (_req, res) => {
 });
 
 app.use('/api/auth', authRoutes);
+app.use('/api/users', userRoutes);
 app.use('/api/products', productRoutes);
 app.use('/api/cart', cartRoutes);
 app.use('/api/orders', orderRoutes);
 app.use('/api/transactions', transactionRoutes);
 app.use('/api/chat', chatRoutes);
+app.use('/api/admin', adminRoutes);
 
 app.use((_req, res) => {
   res.status(404).json({ success: false, message: 'Route not found.' });

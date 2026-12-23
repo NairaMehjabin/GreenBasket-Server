@@ -1,8 +1,8 @@
 import { Request, Response } from "express";
 import { fromNodeHeaders } from "better-auth/node";
+import mongoose from "mongoose";
 import { getAuth } from "../config/auth";
 import { User, UserRole } from "../models/User";
-import mongoose from "mongoose";
 
 function normalizeRole(input?: string): UserRole {
   const val = (input || "").toLowerCase();
@@ -19,6 +19,19 @@ async function getAuthApi() {
     throw new Error("Better Auth API failed to initialize.");
   }
   return authInstance.api;
+}
+
+async function isAccountBlocked(email: string): Promise<boolean> {
+  const normalized = email.toLowerCase().trim();
+  const profile = await User.findOne({ email: normalized }).lean();
+  if (profile && profile.isActive === false) return true;
+
+  const db = mongoose.connection.db;
+  if (db) {
+    const authDoc = await db.collection("user").findOne({ email: normalized });
+    if (authDoc?.banned === true) return true;
+  }
+  return false;
 }
 
 export async function registerUser(req: Request, res: Response) {
@@ -110,6 +123,13 @@ export async function loginUser(req: Request, res: Response) {
     }
 
     const normalizedEmail = String(email).trim().toLowerCase();
+    if (await isAccountBlocked(normalizedEmail)) {
+      return res.status(403).json({
+        success: false,
+        message: "Account is blocked or deactivated.",
+      });
+    }
+
     const api = await getAuthApi();
 
     const signInRes = await api.signInEmail({
@@ -135,12 +155,6 @@ export async function loginUser(req: Request, res: Response) {
     }
 
     const profile = await User.findOne({ email: normalizedEmail });
-    if (profile && !profile.isActive) {
-      return res.status(403).json({
-        success: false,
-        message: "Account is deactivated.",
-      });
-    }
 
     return res.status(200).json({
       success: true,
@@ -170,9 +184,12 @@ export async function getCurrentSession(req: Request, res: Response) {
       return res.status(401).json({ success: false, user: null });
     }
 
-    const profile = await User.findOne({
-      email: session.user.email.toLowerCase(),
-    });
+    const email = session.user.email.toLowerCase();
+    if (await isAccountBlocked(email)) {
+      return res.status(403).json({ success: false, user: null, message: "Account is blocked." });
+    }
+
+    const profile = await User.findOne({ email });
 
     return res.status(200).json({
       success: true,
@@ -206,9 +223,6 @@ export async function logoutUser(req: Request, res: Response) {
     return res.status(200).json({ success: true, message: "Signed out." });
   }
 }
-
-
-// Add to controllers/authController.ts
 
 export async function getUserProfileById(req: Request, res: Response) {
   try {
@@ -252,14 +266,23 @@ export async function updateUserProfile(req: Request, res: Response) {
     }
 
     const { name, photoUrl, image } = req.body || {};
-    const nextPhotoUrl = typeof photoUrl === "string" ? photoUrl.trim() : typeof image === "string" ? image.trim() : undefined;
+    const nextPhotoUrl =
+      typeof photoUrl === "string"
+        ? photoUrl.trim()
+        : typeof image === "string"
+          ? image.trim()
+          : undefined;
 
     const updates: Record<string, unknown> = {};
+    const authUpdates: Record<string, unknown> = { updatedAt: new Date() };
+
     if (typeof name === "string" && name.trim()) {
       updates.name = name.trim();
+      authUpdates.name = name.trim();
     }
     if (nextPhotoUrl !== undefined) {
       updates.photoUrl = nextPhotoUrl;
+      authUpdates.image = nextPhotoUrl;
     }
 
     const email = session.user.email.toLowerCase();
@@ -271,6 +294,11 @@ export async function updateUserProfile(req: Request, res: Response) {
 
     if (!updated) {
       return res.status(404).json({ success: false, message: "Profile not found." });
+    }
+
+    const db = mongoose.connection.db;
+    if (db && Object.keys(authUpdates).length > 1) {
+      await db.collection("user").updateOne({ email }, { $set: authUpdates });
     }
 
     return res.status(200).json({
