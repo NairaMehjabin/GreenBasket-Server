@@ -4,9 +4,6 @@ import { fromNodeHeaders } from 'better-auth/node';
 import { Transaction } from '../models/Transaction';
 import { Order } from '../models/Order';
 import { getAuth } from '../config/auth';
-import { refundOrderPayment } from '../services/refundService';
-
-export { refundOrderPayment };
 
 const stripeSecret = process.env.STRIPE_SECRET_KEY || '';
 const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET || '';
@@ -17,20 +14,34 @@ const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:3000')
   .replace(/\/+$/, '');
 
 async function getSessionUser(req: Request) {
-  const auth = await getAuth();
-  const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
-  if (!session?.user) return null;
-  const raw = session.user as unknown as Record<string, unknown>;
-  return {
-    id: String(raw.id || ''),
-    email: String(raw.email || '').toLowerCase(),
-    name: typeof raw.name === 'string' ? raw.name : 'Member',
-    role: typeof raw.role === 'string' ? raw.role.toLowerCase() : 'customer',
-  };
+  try {
+    const auth = await getAuth();
+    const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
+    if (!session?.user) return null;
+    const raw = session.user as unknown as Record<string, unknown>;
+    return {
+      id: String(raw.id || ''),
+      email: String(raw.email || '').toLowerCase(),
+      name: typeof raw.name === 'string' ? raw.name : 'Member',
+      role: typeof raw.role === 'string' ? raw.role.toLowerCase() : 'customer',
+    };
+  } catch (err) {
+    console.error('getSessionUser error:', err);
+    return null;
+  }
 }
 
 function isStaff(role: string) {
   return role === 'admin' || role === 'manager' || role === 'store_manager';
+}
+
+function isOrderApproved(order: { approvalStatus?: string; orderStatus?: string }) {
+  return (
+    order.approvalStatus === 'approved' ||
+    ['approved', 'confirmed', 'preparing', 'ready_for_delivery', 'out_for_delivery', 'delivered'].includes(
+      String(order.orderStatus || '').toLowerCase()
+    )
+  );
 }
 
 // GET /api/transactions (Admin only)
@@ -89,9 +100,6 @@ export async function getTransactions(req: Request, res: Response): Promise<void
               ],
             },
           },
-          refundedAmount: {
-            $sum: { $cond: [{ $eq: ['$status', 'refunded'] }, '$amount', 0] },
-          },
         },
       },
     ]);
@@ -103,7 +111,6 @@ export async function getTransactions(req: Request, res: Response): Promise<void
         totalCount: 0,
         paidRevenue: 0,
         codPendingAmount: 0,
-        refundedAmount: 0,
       },
     });
   } catch (err) {
@@ -131,16 +138,12 @@ export async function getMyTransactions(req: Request, res: Response): Promise<vo
     }
 
     const transactions = await Transaction.find(filter).sort({ createdAt: -1 }).lean();
-    const refunds = transactions.filter((t) => t.status === 'refunded');
 
     res.json({
       success: true,
       transactions,
-      refunds,
       summary: {
         totalCount: transactions.length,
-        refundCount: refunds.length,
-        refundedAmount: refunds.reduce((sum, r) => sum + Number(r.amount || 0), 0),
       },
     });
   } catch (err) {
@@ -163,7 +166,7 @@ export async function createStripeCheckoutSession(req: Request, res: Response): 
       return;
     }
 
-    const { orderId } = req.body as { orderId?: string };
+    const { orderId } = (req.body || {}) as { orderId?: string };
     if (!orderId) {
       res.status(400).json({ success: false, message: 'orderId is required.' });
       return;
@@ -177,6 +180,28 @@ export async function createStripeCheckoutSession(req: Request, res: Response): 
 
     if (order.userId !== user.id && order.userEmail !== user.email) {
       res.status(403).json({ success: false, message: 'Forbidden.' });
+      return;
+    }
+
+    if (order.paymentStatus === 'paid') {
+      res.status(400).json({ success: false, message: 'This order is already paid.' });
+      return;
+    }
+
+    if (
+      order.orderStatus === 'cancelled' ||
+      order.orderStatus === 'disapproved' ||
+      order.approvalStatus === 'disapproved'
+    ) {
+      res.status(400).json({ success: false, message: 'Cancelled or disapproved orders cannot be paid.' });
+      return;
+    }
+
+    if (!isOrderApproved(order)) {
+      res.status(409).json({
+        success: false,
+        message: 'Stripe payment unlocks after manager approval.',
+      });
       return;
     }
 
@@ -203,7 +228,7 @@ export async function createStripeCheckoutSession(req: Request, res: Response): 
 
     await Transaction.findOneAndUpdate(
       { orderId: order.orderId },
-      { $set: { stripeSessionId: session.id, paymentMethod: 'stripe' } },
+      { $set: { stripeSessionId: session.id, paymentMethod: 'stripe', status: 'pending' } },
       { upsert: false }
     );
 
@@ -258,7 +283,12 @@ export async function verifyStripeSession(req: Request, res: Response): Promise<
       typeof session.payment_intent === 'string' ? session.payment_intent : undefined;
 
     if (session.payment_status === 'paid') {
+      const approved = isOrderApproved(order);
       order.paymentStatus = 'paid';
+      if (approved && (order.orderStatus === 'approved' || order.orderStatus === 'pending')) {
+        order.orderStatus = 'confirmed';
+        order.riderProgress = Math.max(Number(order.riderProgress) || 0, 20);
+      }
       await order.save();
 
       await Transaction.findOneAndUpdate(
@@ -273,7 +303,11 @@ export async function verifyStripeSession(req: Request, res: Response): Promise<
         }
       );
 
-      res.json({ success: true, status: 'paid', orderId: order.orderId });
+      res.json({
+        success: true,
+        status: 'paid',
+        orderId: order.orderId,
+      });
       return;
     }
 
@@ -319,10 +353,29 @@ export async function handleStripeWebhook(req: Request, res: Response): Promise<
         typeof session.payment_intent === 'string' ? session.payment_intent : undefined;
 
       if (orderId && session.payment_status === 'paid') {
+        const existing = await Order.findOne({ orderId });
+        const approved = existing ? isOrderApproved(existing) : false;
+        const nextOrderStatus =
+          approved && (existing?.orderStatus === 'approved' || existing?.orderStatus === 'pending')
+            ? 'confirmed'
+            : existing?.orderStatus;
+        const nextProgress =
+          nextOrderStatus === 'confirmed'
+            ? Math.max(Number(existing?.riderProgress) || 0, 20)
+            : existing?.riderProgress;
+
         await Order.findOneAndUpdate(
           { orderId },
-          { $set: { paymentStatus: 'paid', stripeSessionId: session.id } }
+          {
+            $set: {
+              paymentStatus: 'paid',
+              stripeSessionId: session.id,
+              ...(nextOrderStatus ? { orderStatus: nextOrderStatus } : {}),
+              ...(typeof nextProgress === 'number' ? { riderProgress: nextProgress } : {}),
+            },
+          }
         );
+
         await Transaction.findOneAndUpdate(
           { orderId },
           {
@@ -335,56 +388,11 @@ export async function handleStripeWebhook(req: Request, res: Response): Promise<
           }
         );
       }
-    } else if (event.type === 'charge.refunded') {
-      const charge = event.data.object as Stripe.Charge;
-      const paymentIntentId =
-        typeof charge.payment_intent === 'string' ? charge.payment_intent : undefined;
-      if (paymentIntentId) {
-        const txn = await Transaction.findOneAndUpdate(
-          { stripePaymentIntentId: paymentIntentId },
-          { $set: { status: 'refunded' } }
-        );
-        if (txn?.orderId) {
-          await Order.findOneAndUpdate(
-            { orderId: txn.orderId },
-            { $set: { paymentStatus: 'refunded', refundedAt: new Date() } }
-          );
-        }
-      }
     }
 
     res.json({ received: true });
   } catch (err) {
     console.error('Stripe webhook handler error:', err);
     res.status(500).json({ received: false });
-  }
-}
-
-// POST /api/transactions/:orderId/refund
-export async function refundOrderTransaction(req: Request, res: Response): Promise<void> {
-  try {
-    const user = await getSessionUser(req);
-    if (!user) {
-      res.status(401).json({ success: false, message: 'Authentication required.' });
-      return;
-    }
-    if (!isStaff(user.role)) {
-      res.status(403).json({ success: false, message: 'Manager or admin role required.' });
-      return;
-    }
-
-    const reason =
-      typeof req.body?.reason === 'string' && req.body.reason.trim()
-        ? req.body.reason.trim()
-        : 'Refunded by manager';
-
-    const result = await refundOrderPayment(req.params.orderId, reason);
-    res.json({ success: true, ...result });
-  } catch (err) {
-    console.error('refundOrderTransaction error:', err);
-    res.status(400).json({
-      success: false,
-      message: err instanceof Error ? err.message : 'Failed to process refund.',
-    });
   }
 }

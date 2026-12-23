@@ -5,7 +5,6 @@ import { fromNodeHeaders } from 'better-auth/node';
 import { Order, type OrderStatus, type PaymentMethod } from '../models/Order';
 import { Transaction } from '../models/Transaction';
 import { Product } from '../models/Product';
-import { refundOrderPayment } from '../services/refundService';
 import { getAuth } from '../config/auth';
 
 interface SessionUser {
@@ -26,20 +25,25 @@ interface OrderLineItem {
 }
 
 async function getSessionUser(req: Request): Promise<SessionUser | null> {
-  const auth = await getAuth();
-  const session = await auth.api.getSession({
-    headers: fromNodeHeaders(req.headers),
-  });
+  try {
+    const auth = await getAuth();
+    const session = await auth.api.getSession({
+      headers: fromNodeHeaders(req.headers),
+    });
 
-  if (!session?.user) return null;
+    if (!session?.user) return null;
 
-  const raw = session.user as unknown as Record<string, unknown>;
-  return {
-    id: String(raw.id || ''),
-    email: String(raw.email || '').toLowerCase(),
-    name: typeof raw.name === 'string' ? raw.name : 'Member',
-    role: typeof raw.role === 'string' ? raw.role.toLowerCase() : 'customer',
-  };
+    const raw = session.user as unknown as Record<string, unknown>;
+    return {
+      id: String(raw.id || ''),
+      email: String(raw.email || '').toLowerCase(),
+      name: typeof raw.name === 'string' ? raw.name : 'Member',
+      role: typeof raw.role === 'string' ? raw.role.toLowerCase() : 'customer',
+    };
+  } catch (err) {
+    console.error('getSessionUser error:', err);
+    return null;
+  }
 }
 
 function isStaff(user: SessionUser): boolean {
@@ -52,8 +56,8 @@ function canAccessOrder(order: { userId: string; userEmail: string }, user: Sess
 }
 
 const STATUS_PROGRESS_MAP: Record<OrderStatus, number> = {
-  pending: 5,
-  approved: 20,
+  pending: 0,
+  approved: 0,
   disapproved: 0,
   confirmed: 20,
   preparing: 40,
@@ -71,6 +75,15 @@ function generateOrderId(): string {
 
 function generateTxnId(prefix: 'COD' | 'STR'): string {
   return `TXN-${prefix}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+}
+
+async function findOrderByIdOrCode(idOrCode: string) {
+  const trimmed = String(idOrCode || '').trim();
+  if (!trimmed) return null;
+  if (/^[a-f\d]{24}$/i.test(trimmed)) {
+    return Order.findById(trimmed);
+  }
+  return Order.findOne({ orderId: trimmed });
 }
 
 async function decrementStockForItems(items: OrderLineItem[]): Promise<{
@@ -93,7 +106,7 @@ async function decrementStockForItems(items: OrderLineItem[]): Promise<{
 
     if (!updated) {
       for (const prev of applied) {
-        await Product.findByIdAndUpdate(prev.productId, { $inc: { stock: prev.qty } });
+        await Product.findByIdAndUpdate(prev.productId, { $inc: { stock: prev.qty } }).catch(() => {});
       }
       return {
         ok: false,
@@ -114,7 +127,7 @@ async function restoreStockForItems(items: OrderLineItem[]): Promise<void> {
     const qty = Math.max(0, Math.floor(Number(item.qty) || 0));
     if (!pid || qty <= 0 || !mongoose.Types.ObjectId.isValid(pid)) continue;
 
-    await Product.findByIdAndUpdate(pid, { $inc: { stock: qty } });
+    await Product.findByIdAndUpdate(pid, { $inc: { stock: qty } }).catch(() => {});
   }
 }
 
@@ -122,14 +135,14 @@ async function markCodTransactionPaidOnDelivery(orderId: string): Promise<void> 
   await Transaction.findOneAndUpdate(
     { orderId, paymentMethod: 'cod', status: { $nin: ['cancelled', 'refunded'] } },
     { $set: { status: 'paid', paidAt: new Date() } }
-  );
+  ).catch(() => {});
 }
 
 async function cancelUnpaidTransactionOnOrderCancel(orderId: string): Promise<void> {
   await Transaction.findOneAndUpdate(
     { orderId, status: { $nin: ['paid', 'refunded'] } },
     { $set: { status: 'cancelled' } }
-  );
+  ).catch(() => {});
 }
 
 // POST /api/orders
@@ -152,7 +165,9 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
       address,
       destination,
       storeName,
-    } = req.body as {
+      customerName,
+      customerPhone,
+    } = (req.body || {}) as {
       items?: OrderLineItem[];
       subtotal?: number;
       deliveryFee?: number;
@@ -161,6 +176,8 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
       address?: string;
       destination?: [number, number];
       storeName?: string;
+      customerName?: string;
+      customerPhone?: string;
     };
 
     if (!Array.isArray(items) || items.length === 0) {
@@ -168,8 +185,21 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
       return;
     }
 
+    const normalizedPhone = String(customerPhone || '').trim();
+    const phoneDigits = normalizedPhone.replace(/\D/g, '');
+    if (phoneDigits.length < 7) {
+      res.status(400).json({
+        success: false,
+        message: 'A valid contact phone number is required before checkout.',
+      });
+      return;
+    }
+
     if (!address || !Array.isArray(destination) || destination.length !== 2) {
-      res.status(400).json({ success: false, message: 'Valid delivery address and coordinates are required.' });
+      res.status(400).json({
+        success: false,
+        message: 'Valid delivery address and coordinates are required.',
+      });
       return;
     }
 
@@ -184,12 +214,15 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
     appliedStock = stockResult.applied;
 
     const computedSubtotal =
-      typeof subtotal === 'number' && subtotal >= 0
+      typeof subtotal === 'number' && Number.isFinite(subtotal) && subtotal >= 0
         ? subtotal
-        : items.reduce((sum, i) => sum + (i.price || 0) * (i.qty || 1), 0);
+        : items.reduce((sum, i) => sum + (Number(i.price) || 0) * (Number(i.qty) || 1), 0);
 
+    const safeFee = Number.isFinite(Number(deliveryFee)) ? Math.max(0, Number(deliveryFee)) : 2.5;
     const computedTotal =
-      typeof total === 'number' && total >= 0 ? total : computedSubtotal + Number(deliveryFee || 0);
+      typeof total === 'number' && Number.isFinite(total) && total >= 0
+        ? total
+        : computedSubtotal + safeFee;
 
     const normalizedMethod: PaymentMethod =
       paymentMethod === 'stripe'
@@ -200,16 +233,21 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
     const txnMethod: 'cod' | 'stripe' = normalizedMethod === 'cod' ? 'cod' : 'stripe';
     const txnCode = generateTxnId(txnMethod === 'stripe' ? 'STR' : 'COD');
     const resolvedStoreName = storeName || items[0]?.storeName || 'GreenBasket Flagship';
+    const resolvedCustomerName =
+      typeof customerName === 'string' && customerName.trim()
+        ? customerName.trim()
+        : sessionUser.name || 'GreenBasket Customer';
 
     const order = await Order.create({
       orderId: generateOrderId(),
       userId: sessionUser.id,
       userEmail: sessionUser.email,
-      userName: sessionUser.name || 'GreenBasket Customer',
+      userName: resolvedCustomerName,
+      customerPhone: normalizedPhone,
       storeName: resolvedStoreName,
       items,
       subtotal: computedSubtotal,
-      deliveryFee: Number(deliveryFee || 0),
+      deliveryFee: safeFee,
       total: computedTotal,
       paymentMethod: normalizedMethod,
       paymentStatus: 'unpaid',
@@ -217,9 +255,9 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
       transactionId: txnCode,
       orderStatus: 'pending',
       riderName: 'Sohel',
-      riderProgress: STATUS_PROGRESS_MAP.pending,
+      riderProgress: 0,
       address: String(address).trim(),
-      destination: [Number(destination[0]), Number(destination[1])],
+      destination: [Number(destination[0]) || 24.3636, Number(destination[1]) || 88.6084],
       stockDeducted: appliedStock.length > 0,
       stockRestored: false,
     });
@@ -230,11 +268,11 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
       orderObjectId: order._id,
       userId: sessionUser.id,
       customerEmail: sessionUser.email,
-      customerName: sessionUser.name || 'GreenBasket Customer',
+      customerName: resolvedCustomerName,
       storeName: resolvedStoreName,
       paymentMethod: txnMethod,
       amount: computedTotal,
-      deliveryFee: Number(deliveryFee || 0),
+      deliveryFee: safeFee,
       currency: 'bdt',
       status: 'pending',
     });
@@ -332,11 +370,7 @@ export async function getOrderById(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const idOrCode = req.params.id;
-    const order = /^[a-f\d]{24}$/i.test(idOrCode)
-      ? await Order.findById(idOrCode)
-      : await Order.findOne({ orderId: idOrCode });
-
+    const order = await findOrderByIdOrCode(req.params.id);
     if (!order) {
       res.status(404).json({ success: false, message: 'Order not found.' });
       return;
@@ -350,7 +384,7 @@ export async function getOrderById(req: Request, res: Response): Promise<void> {
     res.json({ success: true, order });
   } catch (err) {
     console.error('getOrderById error:', err);
-    res.status(400).json({ success: false, message: 'Invalid order identifier.' });
+    res.status(500).json({ success: false, message: 'Failed to fetch order.' });
   }
 }
 
@@ -363,11 +397,7 @@ export async function cancelOrder(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const idOrCode = req.params.id;
-    const order = /^[a-f\d]{24}$/i.test(idOrCode)
-      ? await Order.findById(idOrCode)
-      : await Order.findOne({ orderId: idOrCode });
-
+    const order = await findOrderByIdOrCode(req.params.id);
     if (!order) {
       res.status(404).json({ success: false, message: 'Order not found.' });
       return;
@@ -397,7 +427,7 @@ export async function cancelOrder(req: Request, res: Response): Promise<void> {
     res.json({ success: true, order });
   } catch (err) {
     console.error('cancelOrder error:', err);
-    res.status(400).json({ success: false, message: 'Could not cancel order.' });
+    res.status(500).json({ success: false, message: 'Could not cancel order.' });
   }
 }
 
@@ -415,39 +445,71 @@ export async function updateOrderStatus(req: Request, res: Response): Promise<vo
       return;
     }
 
-    const nextStatus = req.body.orderStatus as OrderStatus;
-    if (!Object.prototype.hasOwnProperty.call(STATUS_PROGRESS_MAP, nextStatus)) {
+    const nextStatus = req.body?.orderStatus as OrderStatus;
+    if (!nextStatus || !Object.prototype.hasOwnProperty.call(STATUS_PROGRESS_MAP, nextStatus)) {
       res.status(400).json({ success: false, message: 'Invalid order status.' });
       return;
     }
 
-    const idOrCode = req.params.id;
-    const order = /^[a-f\d]{24}$/i.test(idOrCode)
-      ? await Order.findById(idOrCode)
-      : await Order.findOne({ orderId: idOrCode });
-
+    const order = await findOrderByIdOrCode(req.params.id);
     if (!order) {
       res.status(404).json({ success: false, message: 'Order not found.' });
       return;
     }
 
-    if (nextStatus === 'approved' || nextStatus === 'confirmed') {
-      order.approvalStatus = 'approved';
-      order.rejectionReason = undefined;
-    }
-
     if (nextStatus === 'disapproved') {
       order.approvalStatus = 'disapproved';
       order.rejectionReason =
-        typeof req.body.reason === 'string' && req.body.reason.trim()
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
           ? req.body.reason.trim()
           : 'Disapproved by manager';
 
-      const refundResult = await refundOrderPayment(order.orderId, order.rejectionReason);
+      if (order.stockDeducted !== false && !order.stockRestored) {
+        await restoreStockForItems(order.items || []);
+        order.stockRestored = true;
+      }
+      await cancelUnpaidTransactionOnOrderCancel(order.orderId);
+
       order.orderStatus = 'disapproved';
       order.riderProgress = 0;
       await order.save();
-      res.json({ success: true, order, refund: refundResult });
+      res.json({ success: true, order });
+      return;
+    }
+
+    if (nextStatus === 'approved') {
+      order.approvalStatus = 'approved';
+      order.rejectionReason = undefined;
+      order.orderStatus = 'approved';
+      order.riderProgress = 0;
+      await order.save();
+      res.json({ success: true, order });
+      return;
+    }
+
+    if (
+      order.approvalStatus !== 'approved' &&
+      nextStatus !== 'pending' &&
+      nextStatus !== 'cancelled'
+    ) {
+      res.status(400).json({
+        success: false,
+        message: 'Order must be approved by a manager before advancing delivery status.',
+      });
+      return;
+    }
+
+    // For Stripe orders, require payment before rider dispatch begins.
+    if (
+      order.paymentMethod === 'stripe' &&
+      order.paymentStatus !== 'paid' &&
+      nextStatus !== 'pending' &&
+      nextStatus !== 'cancelled'
+    ) {
+      res.status(409).json({
+        success: false,
+        message: 'Customer must complete Stripe payment before the rider can start delivery.',
+      });
       return;
     }
 
@@ -459,22 +521,32 @@ export async function updateOrderStatus(req: Request, res: Response): Promise<vo
       await cancelUnpaidTransactionOnOrderCancel(order.orderId);
     }
 
-    if (nextStatus === 'delivered' && order.paymentMethod === 'cod') {
-      order.paymentStatus = 'paid';
-      await markCodTransactionPaidOnDelivery(order.orderId);
+    if (nextStatus === 'delivered') {
+      if (order.paymentMethod === 'cod') {
+        order.paymentStatus = 'paid';
+        await markCodTransactionPaidOnDelivery(order.orderId);
+      }
+      order.orderStatus = 'delivered';
+      order.riderProgress = 100;
+      await order.save();
+      res.json({ success: true, order });
+      return;
     }
 
     order.orderStatus = nextStatus;
-    order.riderProgress =
-      typeof req.body.riderProgress === 'number'
-        ? Math.max(0, Math.min(100, req.body.riderProgress))
-        : STATUS_PROGRESS_MAP[nextStatus];
+    if (nextStatus === 'pending') {
+      order.riderProgress = 0;
+    } else if (typeof req.body?.riderProgress === 'number' && Number.isFinite(req.body.riderProgress)) {
+      order.riderProgress = Math.max(0, Math.min(100, req.body.riderProgress));
+    } else {
+      order.riderProgress = STATUS_PROGRESS_MAP[nextStatus];
+    }
 
     await order.save();
     res.json({ success: true, order });
   } catch (err) {
     console.error('updateOrderStatus error:', err);
-    res.status(400).json({ success: false, message: 'Failed to update order status.' });
+    res.status(500).json({ success: false, message: 'Failed to update order status.' });
   }
 }
 
@@ -487,11 +559,7 @@ export async function deleteOrder(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const idOrCode = req.params.id;
-    const order = /^[a-f\d]{24}$/i.test(idOrCode)
-      ? await Order.findById(idOrCode)
-      : await Order.findOne({ orderId: idOrCode });
-
+    const order = await findOrderByIdOrCode(req.params.id);
     if (!order) {
       res.status(404).json({ success: false, message: 'Order not found.' });
       return;
@@ -518,7 +586,7 @@ export async function deleteOrder(req: Request, res: Response): Promise<void> {
     res.json({ success: true, deletedOrderId: order.orderId });
   } catch (err) {
     console.error('deleteOrder error:', err);
-    res.status(400).json({ success: false, message: 'Could not delete order.' });
+    res.status(500).json({ success: false, message: 'Could not delete order.' });
   }
 }
 
@@ -560,11 +628,7 @@ export async function completeOrderDelivery(req: Request, res: Response): Promis
       return;
     }
 
-    const idOrCode = req.params.id;
-    const order = /^[a-f\d]{24}$/i.test(idOrCode)
-      ? await Order.findById(idOrCode)
-      : await Order.findOne({ orderId: idOrCode });
-
+    const order = await findOrderByIdOrCode(req.params.id);
     if (!order) {
       res.status(404).json({ success: false, message: 'Order not found.' });
       return;
@@ -575,8 +639,17 @@ export async function completeOrderDelivery(req: Request, res: Response): Promis
       return;
     }
 
-    if (order.orderStatus === 'cancelled' || order.orderStatus === 'disapproved') {
-      res.status(400).json({ success: false, message: 'Inactive orders cannot be delivered.' });
+    if (
+      order.approvalStatus !== 'approved' ||
+      order.orderStatus === 'pending' ||
+      order.orderStatus === 'approved' ||
+      order.orderStatus === 'cancelled' ||
+      order.orderStatus === 'disapproved'
+    ) {
+      res.status(400).json({
+        success: false,
+        message: 'Only dispatched orders can be marked as delivered.',
+      });
       return;
     }
 
@@ -591,6 +664,6 @@ export async function completeOrderDelivery(req: Request, res: Response): Promis
     res.json({ success: true, order });
   } catch (err) {
     console.error('completeOrderDelivery error:', err);
-    res.status(400).json({ success: false, message: 'Could not mark order as delivered.' });
+    res.status(500).json({ success: false, message: 'Could not mark order as delivered.' });
   }
 }

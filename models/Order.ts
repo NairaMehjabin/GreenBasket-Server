@@ -30,6 +30,7 @@ export interface IOrder extends Document {
   userId: string;
   userEmail: string;
   userName: string;
+  customerPhone: string;
   storeName?: string;
   items: IOrderItem[];
   subtotal: number;
@@ -74,6 +75,7 @@ const OrderSchema = new Schema<IOrder>(
     userId: { type: String, required: true, index: true },
     userEmail: { type: String, required: true, lowercase: true, trim: true, index: true },
     userName: { type: String, required: true, trim: true },
+    customerPhone: { type: String, required: true, trim: true, default: '' },
     storeName: { type: String, trim: true, default: 'GreenBasket Flagship' },
     items: {
       type: [OrderItemSchema],
