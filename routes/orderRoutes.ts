@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   createOrder,
   getMyOrders,
+  getManagerOrders,
   getOrdersByUserEmail,
   getOrders,
   getOrderById,
@@ -17,6 +18,7 @@ const router = Router();
 router.post('/', createOrder);
 router.get('/', getOrders);
 router.get('/mine', getMyOrders);
+router.get('/manager', getManagerOrders);
 router.get('/user/:email', getOrdersByUserEmail);
 router.delete('/clear-finished', clearFinishedOrders);
 router.get('/:id', getOrderById);

@@ -2,18 +2,45 @@ import mongoose, { Schema, Document, Model } from 'mongoose';
 
 export type OrderStatus =
   | 'pending'
-  | 'approved'
-  | 'disapproved'
   | 'confirmed'
   | 'preparing'
   | 'ready_for_delivery'
   | 'out_for_delivery'
   | 'delivered'
-  | 'cancelled';
+  | 'cancelled'
+  // Kept for backward compatibility with existing documents; prefer approvalStatus
+  | 'approved'
+  | 'disapproved';
 
 export type ApprovalStatus = 'pending' | 'approved' | 'disapproved';
 export type PaymentMethod = 'cod' | 'stripe' | 'sslcommerz';
 export type PaymentStatus = 'unpaid' | 'paid' | 'failed' | 'cancelled' | 'refunded';
+
+export type UserFacingOrderLabel = 'Approved' | 'Approved — Payment Due' | 'Rejected';
+
+export function getUserFacingOrderLabel(order: {
+  approvalStatus?: ApprovalStatus;
+  orderStatus: OrderStatus;
+  paymentMethod?: PaymentMethod;
+  paymentStatus?: PaymentStatus;
+}): UserFacingOrderLabel {
+  if (order.approvalStatus === 'disapproved' || order.orderStatus === 'disapproved' || order.orderStatus === 'cancelled') {
+    return 'Rejected';
+  }
+  const isApproved =
+    order.approvalStatus === 'approved' ||
+    order.orderStatus === 'approved' ||
+    order.orderStatus === 'confirmed' ||
+    order.orderStatus === 'preparing' ||
+    order.orderStatus === 'ready_for_delivery' ||
+    order.orderStatus === 'out_for_delivery' ||
+    order.orderStatus === 'delivered';
+
+  if (isApproved && order.paymentMethod !== 'cod' && order.paymentStatus !== 'paid') {
+    return 'Approved — Payment Due';
+  }
+  return 'Approved';
+}
 
 export interface IOrderItem {
   productId?: string;
@@ -31,7 +58,8 @@ export interface IOrder extends Document {
   userEmail: string;
   userName: string;
   customerPhone: string;
-  storeName?: string;
+  storeName: string;
+  assignedStoreId?: string;
   items: IOrderItem[];
   subtotal: number;
   deliveryFee: number;
@@ -76,7 +104,8 @@ const OrderSchema = new Schema<IOrder>(
     userEmail: { type: String, required: true, lowercase: true, trim: true, index: true },
     userName: { type: String, required: true, trim: true },
     customerPhone: { type: String, required: true, trim: true, default: '' },
-    storeName: { type: String, trim: true, default: 'GreenBasket Flagship' },
+    storeName: { type: String, trim: true, default: 'GreenBasket Flagship', index: true },
+    assignedStoreId: { type: String, trim: true, index: true },
     items: {
       type: [OrderItemSchema],
       validate: [(v: IOrderItem[]) => v.length > 0, 'Order must contain at least one item'],
@@ -109,16 +138,17 @@ const OrderSchema = new Schema<IOrder>(
       type: String,
       enum: [
         'pending',
-        'approved',
-        'disapproved',
         'confirmed',
         'preparing',
         'ready_for_delivery',
         'out_for_delivery',
         'delivered',
         'cancelled',
+        'approved',
+        'disapproved',
       ],
       default: 'pending',
+      index: true,
     },
     riderName: { type: String, default: 'Sohel' },
     riderProgress: { type: Number, min: 0, max: 100, default: 5 },

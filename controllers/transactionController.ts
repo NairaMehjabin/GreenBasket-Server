@@ -13,6 +13,18 @@ const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:3000')
   .trim()
   .replace(/\/+$/, '');
 
+function extractStoreName(raw: Record<string, unknown>): string {
+  const candidates = [raw.storeName, raw.assignedStore, raw.assignedStoreName, raw.store];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c.trim();
+  }
+  return '';
+}
+
+function escapeRegex(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 async function getSessionUser(req: Request) {
   try {
     const auth = await getAuth();
@@ -24,6 +36,7 @@ async function getSessionUser(req: Request) {
       email: String(raw.email || '').toLowerCase(),
       name: typeof raw.name === 'string' ? raw.name : 'Member',
       role: typeof raw.role === 'string' ? raw.role.toLowerCase() : 'customer',
+      storeName: extractStoreName(raw) || undefined,
     };
   } catch (err) {
     console.error('getSessionUser error:', err);
@@ -67,7 +80,7 @@ export async function getTransactions(req: Request, res: Response): Promise<void
     if (status && status !== 'all') filter.status = status;
     if (method && method !== 'all') filter.paymentMethod = method;
     if (q) {
-      const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      const rx = new RegExp(escapeRegex(q), 'i');
       filter.$or = [
         { transactionId: rx },
         { orderId: rx },
@@ -116,6 +129,93 @@ export async function getTransactions(req: Request, res: Response): Promise<void
   } catch (err) {
     console.error('getTransactions error:', err);
     res.status(500).json({ success: false, message: 'Failed to load transactions.' });
+  }
+}
+
+// GET /api/transactions/manager (Store Manager scoped to assigned store; Admin can pass ?storeName=)
+export async function getManagerTransactions(req: Request, res: Response): Promise<void> {
+  try {
+    const user = await getSessionUser(req);
+    if (!user) {
+      res.status(401).json({ success: false, message: 'Authentication required.' });
+      return;
+    }
+    if (!isStaff(user.role)) {
+      res.status(403).json({ success: false, message: 'Store manager or admin access required.' });
+      return;
+    }
+
+    const requestedStore =
+      typeof req.query.storeName === 'string' ? req.query.storeName.trim() : '';
+    const effectiveStore =
+      user.role === 'admin' ? requestedStore : user.storeName || requestedStore;
+
+    const baseFilter: Record<string, unknown> = {};
+    if (effectiveStore) {
+      baseFilter.storeName = new RegExp(`^${escapeRegex(effectiveStore)}$`, 'i');
+    }
+
+    const filter: Record<string, unknown> = { ...baseFilter };
+    const status =
+      typeof req.query.status === 'string' ? req.query.status.toLowerCase().trim() : '';
+    const method =
+      typeof req.query.method === 'string' ? req.query.method.toLowerCase().trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+
+    if (status && status !== 'all') filter.status = status;
+    if (method && method !== 'all') filter.paymentMethod = method;
+    if (q) {
+      const rx = new RegExp(escapeRegex(q), 'i');
+      filter.$or = [
+        { transactionId: rx },
+        { orderId: rx },
+        { customerEmail: rx },
+        { customerName: rx },
+      ];
+    }
+
+    const transactions = await Transaction.find(filter).sort({ createdAt: -1 }).lean();
+
+    const summaryAgg = await Transaction.aggregate([
+      { $match: baseFilter },
+      {
+        $group: {
+          _id: null,
+          totalCount: { $sum: 1 },
+          paidRevenue: {
+            $sum: { $cond: [{ $eq: ['$status', 'paid'] }, '$amount', 0] },
+          },
+          codPendingAmount: {
+            $sum: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ['$paymentMethod', 'cod'] },
+                    { $eq: ['$status', 'pending'] },
+                  ],
+                },
+                '$amount',
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ]);
+
+    res.json({
+      success: true,
+      storeName: effectiveStore || null,
+      transactions,
+      summary: summaryAgg[0] || {
+        totalCount: 0,
+        paidRevenue: 0,
+        codPendingAmount: 0,
+      },
+    });
+  } catch (err) {
+    console.error('getManagerTransactions error:', err);
+    res.status(500).json({ success: false, message: 'Failed to load store transactions.' });
   }
 }
 
