@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "tsx watch server.ts",
     "build": "tsc",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "seed": "tsx seed.ts"
   },
   "dependencies": {
     "@better-auth/mongo-adapter": "^1.7.31",
@@ -15,7 +16,8 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "mongodb": "^7.10.1",
-    "mongoose": "^8.9.5"
+    "mongoose": "^8.9.5",
+    "stripe": "^23.4.0"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

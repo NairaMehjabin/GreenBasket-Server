@@ -9,7 +9,7 @@ export type OrderStatus =
   | 'delivered'
   | 'cancelled';
 
-export type PaymentMethod = 'cod' | 'sslcommerz';
+export type PaymentMethod = 'cod' | 'stripe' | 'sslcommerz';
 export type PaymentStatus = 'unpaid' | 'paid' | 'failed' | 'cancelled' | 'refunded';
 
 export interface IOrderItem {
@@ -35,12 +35,15 @@ export interface IOrder extends Document {
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;
   transactionId?: string;
+  stripeSessionId?: string;
   orderStatus: OrderStatus;
   riderName: string;
   riderProgress: number;
   address: string;
   destination: [number, number];
   origin: [number, number];
+  stockDeducted?: boolean;
+  stockRestored?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -72,13 +75,18 @@ const OrderSchema = new Schema<IOrder>(
     subtotal: { type: Number, required: true, min: 0 },
     deliveryFee: { type: Number, required: true, min: 0, default: 2.5 },
     total: { type: Number, required: true, min: 0 },
-    paymentMethod: { type: String, enum: ['cod', 'sslcommerz'], default: 'cod' },
+    paymentMethod: {
+      type: String,
+      enum: ['cod', 'stripe', 'sslcommerz'],
+      default: 'cod',
+    },
     paymentStatus: {
       type: String,
       enum: ['unpaid', 'paid', 'failed', 'cancelled', 'refunded'],
       default: 'unpaid',
     },
     transactionId: { type: String },
+    stripeSessionId: { type: String, index: true },
     orderStatus: {
       type: String,
       enum: [
@@ -104,6 +112,8 @@ const OrderSchema = new Schema<IOrder>(
       type: [Number],
       default: [24.3636, 88.6084],
     },
+    stockDeducted: { type: Boolean, default: true },
+    stockRestored: { type: Boolean, default: false },
   },
   { timestamps: true }
 );

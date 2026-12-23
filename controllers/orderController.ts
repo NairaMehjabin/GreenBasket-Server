@@ -2,7 +2,8 @@ import { Request, Response } from 'express';
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { fromNodeHeaders } from 'better-auth/node';
-import { Order, type OrderStatus } from '../models/Order';
+import { Order, type OrderStatus, type PaymentMethod } from '../models/Order';
+import { Transaction } from '../models/Transaction';
 import { Product } from '../models/Product';
 import { getAuth } from '../config/auth';
 
@@ -65,6 +66,10 @@ function generateOrderId(): string {
   return `GB-${stamp}-${rand}`;
 }
 
+function generateTxnId(prefix: 'COD' | 'STR'): string {
+  return `TXN-${prefix}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+}
+
 async function decrementStockForItems(items: OrderLineItem[]): Promise<{
   ok: boolean;
   message?: string;
@@ -108,6 +113,21 @@ async function restoreStockForItems(items: OrderLineItem[]): Promise<void> {
 
     await Product.findByIdAndUpdate(pid, { $inc: { stock: qty } });
   }
+}
+
+async function markCodTransactionPaidOnDelivery(orderId: string): Promise<void> {
+  await Transaction.findOneAndUpdate(
+    { orderId, paymentMethod: 'cod', status: { $nin: ['cancelled', 'refunded'] } },
+    { $set: { status: 'paid', paidAt: new Date() } }
+  );
+}
+
+async function cancelUnpaidTransactionOnOrderCancel(orderId: string): Promise<void> {
+  // Never overwrite a paid Stripe transaction on order cancellation
+  await Transaction.findOneAndUpdate(
+    { orderId, status: { $nin: ['paid', 'refunded'] } },
+    { $set: { status: 'cancelled' } }
+  );
 }
 
 // POST /api/orders
@@ -169,18 +189,29 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
     const computedTotal =
       typeof total === 'number' && total >= 0 ? total : computedSubtotal + Number(deliveryFee || 0);
 
+    const normalizedMethod: PaymentMethod =
+      paymentMethod === 'stripe'
+        ? 'stripe'
+        : paymentMethod === 'sslcommerz'
+          ? 'sslcommerz'
+          : 'cod';
+    const txnMethod: 'cod' | 'stripe' = normalizedMethod === 'cod' ? 'cod' : 'stripe';
+    const txnCode = generateTxnId(txnMethod === 'stripe' ? 'STR' : 'COD');
+    const resolvedStoreName = storeName || items[0]?.storeName || 'GreenBasket Flagship';
+
     const order = await Order.create({
       orderId: generateOrderId(),
       userId: sessionUser.id,
       userEmail: sessionUser.email,
       userName: sessionUser.name || 'GreenBasket Customer',
-      storeName: storeName || items[0]?.storeName || 'GreenBasket Flagship',
+      storeName: resolvedStoreName,
       items,
       subtotal: computedSubtotal,
       deliveryFee: Number(deliveryFee || 0),
       total: computedTotal,
-      paymentMethod: paymentMethod === 'sslcommerz' ? 'sslcommerz' : 'cod',
+      paymentMethod: normalizedMethod,
       paymentStatus: 'unpaid',
+      transactionId: txnCode,
       orderStatus: 'pending',
       riderName: 'Sohel',
       riderProgress: STATUS_PROGRESS_MAP.pending,
@@ -190,7 +221,23 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
       stockRestored: false,
     });
 
-    res.status(201).json({ success: true, order });
+    // Record transaction as pending: COD only counts as paid on delivery; Stripe counts on webhook
+    await Transaction.create({
+      transactionId: txnCode,
+      orderId: order.orderId,
+      orderObjectId: order._id,
+      userId: sessionUser.id,
+      customerEmail: sessionUser.email,
+      customerName: sessionUser.name || 'GreenBasket Customer',
+      storeName: resolvedStoreName,
+      paymentMethod: txnMethod,
+      amount: computedTotal,
+      deliveryFee: Number(deliveryFee || 0),
+      currency: 'bdt',
+      status: 'pending',
+    });
+
+    res.status(201).json({ success: true, order, transactionId: txnCode });
   } catch (err) {
     for (const prev of appliedStock) {
       await Product.findByIdAndUpdate(prev.productId, { $inc: { stock: prev.qty } }).catch(() => {});
@@ -334,20 +381,16 @@ export async function cancelOrder(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const doc = order as unknown as {
-      items?: OrderLineItem[];
-      stockDeducted?: boolean;
-      stockRestored?: boolean;
-    };
-
-    if (doc.stockDeducted !== false && !doc.stockRestored) {
-      await restoreStockForItems(doc.items || []);
-      doc.stockRestored = true;
+    if (order.stockDeducted !== false && !order.stockRestored) {
+      await restoreStockForItems(order.items || []);
+      order.stockRestored = true;
     }
 
     order.orderStatus = 'cancelled';
     order.riderProgress = 0;
     await order.save();
+
+    await cancelUnpaidTransactionOnOrderCancel(order.orderId);
 
     res.json({ success: true, order });
   } catch (err) {
@@ -386,15 +429,17 @@ export async function updateOrderStatus(req: Request, res: Response): Promise<vo
       return;
     }
 
-    const doc = order as unknown as {
-      items?: OrderLineItem[];
-      stockDeducted?: boolean;
-      stockRestored?: boolean;
-    };
+    if (nextStatus === 'cancelled') {
+      if (order.stockDeducted !== false && !order.stockRestored) {
+        await restoreStockForItems(order.items || []);
+        order.stockRestored = true;
+      }
+      await cancelUnpaidTransactionOnOrderCancel(order.orderId);
+    }
 
-    if (nextStatus === 'cancelled' && doc.stockDeducted !== false && !doc.stockRestored) {
-      await restoreStockForItems(doc.items || []);
-      doc.stockRestored = true;
+    if (nextStatus === 'delivered' && order.paymentMethod === 'cod') {
+      order.paymentStatus = 'paid';
+      await markCodTransactionPaidOnDelivery(order.orderId);
     }
 
     order.orderStatus = nextStatus;
@@ -480,7 +525,6 @@ export async function clearFinishedOrders(req: Request, res: Response): Promise<
   }
 }
 
-
 // PATCH /api/orders/:id/complete (owner or staff when tracker reaches 100%)
 export async function completeOrderDelivery(req: Request, res: Response): Promise<void> {
   try {
@@ -512,6 +556,10 @@ export async function completeOrderDelivery(req: Request, res: Response): Promis
 
     order.orderStatus = 'delivered';
     order.riderProgress = 100;
+    if (order.paymentMethod === 'cod') {
+      order.paymentStatus = 'paid';
+      await markCodTransactionPaidOnDelivery(order.orderId);
+    }
     await order.save();
 
     res.json({ success: true, order });

@@ -1,117 +1,129 @@
-import 'dotenv/config';
+import crypto from 'node:crypto';
 import mongoose from 'mongoose';
-import { connectDB } from './config/db';
-import { Product } from './models/Product';
+import 'dotenv/config';
 
-const DEFAULT_STORE_ID = new mongoose.Types.ObjectId('65f000000000000000000001');
-const DEFAULT_STORE_NAME = 'GreenBasket Flagship';
+const MONGODB_URI = process.env.MONGODB_URI;
+const DB_NAME = process.env.MONGODB_DB_NAME || 'greenbasket';
+const ADMIN_EMAIL = (process.env.SEED_ADMIN_EMAIL || 'admin@gmail.com').toLowerCase().trim();
+const ADMIN_PASSWORD = process.env.SEED_ADMIN_PASSWORD || 'Admin123';
+const ADMIN_NAME = process.env.SEED_ADMIN_NAME || 'Admin';
+const ADMIN_PHOTO =
+  process.env.SEED_ADMIN_PHOTO ||
+  'https://i.pinimg.com/736x/2c/47/d5/2c47d5dd5b532f83bb55c4cd6f5bd1ef.jpg';
 
-const SEED_PRODUCTS = [
-  {
-    name: 'Pink Lady Apples',
-    slug: 'pink-lady-apples',
-    description: 'Crisp, tart-sweet orchard apples with a blush-pink skin, great for snacking and baking.',
-    category: 'Fruit',
-    storeId: DEFAULT_STORE_ID,
-    storeName: DEFAULT_STORE_NAME,
-    unit: '1 kg',
-    price: 380,
-    discountPrice: 320,
-    stock: 45,
-    imageUrl: 'https://i.pinimg.com/736x/28/54/58/285458fbd04f13f20c7496a2112245c8.jpg',
-    isFeatured: true,
-  },
-  {
-    name: 'Cherries',
-    slug: 'cherries',
-    description: 'Juicy, dark-red seasonal cherries packed with natural sweetness.',
-    category: 'Fruit',
-    storeId: DEFAULT_STORE_ID,
-    storeName: DEFAULT_STORE_NAME,
-    unit: '500 g',
-    price: 650,
-    discountPrice: null,
-    stock: 20,
-    imageUrl: 'https://i.pinimg.com/736x/39/91/68/39916865afaccb7c19877fd0be5823ae.jpg',
-    isFeatured: true,
-  },
-  {
-    name: 'Strawberry Swirl Heart Loaf',
-    slug: 'strawberry-swirl-heart-loaf',
-    description: 'Tender bakery loaf ribboned with sweet strawberry jam in a heart-shaped crumb.',
-    category: 'Bread',
-    storeId: DEFAULT_STORE_ID,
-    storeName: DEFAULT_STORE_NAME,
-    unit: '1 loaf',
-    price: 290,
-    discountPrice: 245,
-    stock: 18,
-    imageUrl: 'https://i.pinimg.com/736x/97/1a/eb/971aebebaa108aa12ab9bc6e2e4400c2.jpg',
-    isFeatured: true,
-  },
-  {
-    name: 'Soft Milk Bread',
-    slug: 'soft-milk-bread',
-    description: 'Pillowy, lightly enriched everyday milk bread for toast and sandwiches.',
-    category: 'Bread',
-    storeId: DEFAULT_STORE_ID,
-    storeName: DEFAULT_STORE_NAME,
-    unit: '1 loaf',
-    price: 180,
-    discountPrice: null,
-    stock: 32,
-    imageUrl: 'https://i.pinimg.com/736x/36/e9/4e/36e94eaa32725c7e31ca201f23c299cd.jpg',
-    isFeatured: false,
-  },
-  {
-    name: 'Strawberry Juice',
-    slug: 'strawberry-juice',
-    description: 'Chilled berry drink blended for a bright, refreshing pour.',
-    category: 'Drink',
-    storeId: DEFAULT_STORE_ID,
-    storeName: DEFAULT_STORE_NAME,
-    unit: '500 ml',
-    price: 160,
-    discountPrice: 135,
-    stock: 5,
-    imageUrl: 'https://i.pinimg.com/1200x/32/95/97/329597b681e13a6b7d499acb0c9f1653.jpg',
-    isFeatured: true,
-  },
-  {
-    name: 'Milk',
-    slug: 'milk',
-    description: 'Fresh pasteurized dairy milk for morning coffee, cereal, and cooking.',
-    category: 'Drink',
-    storeId: DEFAULT_STORE_ID,
-    storeName: DEFAULT_STORE_NAME,
-    unit: '1 L',
-    price: 110,
-    discountPrice: null,
-    stock: 60,
-    imageUrl: 'https://i.pinimg.com/736x/ee/d1/21/eed121a6e976465d77f93a0b4115e866.jpg',
-    isFeatured: false,
-  },
-];
+function hashBetterAuthPassword(password: string) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const keyLen = 64;
+  const derived = crypto.scryptSync(password, salt, keyLen, {
+    N: 16384,
+    r: 16,
+    p: 1,
+    maxmem: 64 * 1024 * 1024,
+  });
+  return `${salt}:${derived.toString('hex')}`;
+}
 
-async function seed(): Promise<void> {
-  try {
-    await connectDB();
+async function seedAdmin() {
+  if (!MONGODB_URI) {
+    throw new Error('Missing MONGODB_URI in environment.');
+  }
 
-    for (const item of SEED_PRODUCTS) {
-      await Product.updateOne(
-        { slug: item.slug },
-        { $set: item },
-        { upsert: true }
+  await mongoose.connect(MONGODB_URI, { dbName: DB_NAME });
+  const db = mongoose.connection.db;
+  if (!db) {
+    throw new Error('Database handle is not available after connecting.');
+  }
+
+  const now = new Date();
+  const usersCol = db.collection('users');
+  const collectionNames = new Set((await db.listCollections().toArray()).map((c) => c.name));
+  const hasBetterAuthUser = collectionNames.has('user');
+  const hasBetterAuthAccount = collectionNames.has('account');
+
+  const existingAppUser = await usersCol.findOne({ email: ADMIN_EMAIL });
+  let authUserId: string | null = existingAppUser?.authUserId || null;
+
+  if (hasBetterAuthUser) {
+    const userCol = db.collection('user');
+    let authUser = await userCol.findOne({ email: ADMIN_EMAIL });
+
+    if (!authUser) {
+      const newId = authUserId || new mongoose.Types.ObjectId().toString();
+      const doc = {
+        _id: newId,
+        id: newId,
+        name: ADMIN_NAME,
+        email: ADMIN_EMAIL,
+        emailVerified: true,
+        image: existingAppUser?.photoUrl || ADMIN_PHOTO,
+        role: 'admin',
+        createdAt: now,
+        updatedAt: now,
+      };
+      await userCol.insertOne(doc as never);
+      authUser = doc;
+
+      if (hasBetterAuthAccount) {
+        const accountCol = db.collection('account');
+        const existingCred = await accountCol.findOne({
+          userId: newId,
+          providerId: 'credential',
+        });
+        if (!existingCred) {
+          const accountId = new mongoose.Types.ObjectId().toString();
+          await accountCol.insertOne({
+            _id: accountId,
+            id: accountId,
+            accountId: newId,
+            providerId: 'credential',
+            userId: newId,
+            password: hashBetterAuthPassword(ADMIN_PASSWORD),
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+      }
+    } else {
+      await userCol.updateOne(
+        { _id: authUser._id },
+        {
+          $set: {
+            role: 'admin',
+            name: authUser.name || ADMIN_NAME,
+            updatedAt: now,
+          },
+        }
       );
     }
 
-    console.log(`Seeded ${SEED_PRODUCTS.length} GreenBasket products.`);
-  } catch (err) {
-    console.error('Seed failed:', err);
-    process.exitCode = 1;
-  } finally {
-    await mongoose.disconnect();
+    authUserId = String(authUser._id || authUser.id);
   }
+
+  await usersCol.updateOne(
+    { email: ADMIN_EMAIL },
+    {
+      $set: {
+        name: existingAppUser?.name || ADMIN_NAME,
+        email: ADMIN_EMAIL,
+        role: 'admin',
+        isActive: true,
+        photoUrl: existingAppUser?.photoUrl || ADMIN_PHOTO,
+        storeName: existingAppUser?.storeName ?? '',
+        ...(authUserId ? { authUserId } : {}),
+        updatedAt: now,
+      },
+      $setOnInsert: {
+        createdAt: now,
+      },
+    },
+    { upsert: true }
+  );
+
+  console.log(`Seeded admin account: ${ADMIN_EMAIL} (role: admin) in db "${DB_NAME}".`);
+  await mongoose.disconnect();
 }
 
-seed();
+seedAdmin().catch((err) => {
+  console.error('Seed failed:', err);
+  process.exit(1);
+});

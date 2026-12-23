@@ -8,7 +8,9 @@ import authRoutes from './routes/authRoutes';
 import productRoutes from './routes/productRoutes';
 import cartRoutes from './routes/cartRoutes';
 import orderRoutes from './routes/orderRoutes';
+import transactionRoutes from './routes/transactionRoutes';
 import chatRoutes from './routes/chatRoutes';
+import { handleStripeWebhook } from './controllers/transactionController';
 
 const clientUrl = process.env.CLIENT_URL;
 if (!clientUrl) {
@@ -37,7 +39,15 @@ app.all('/api/auth/*splat', async (req, res) => {
   return handler(req, res);
 });
 
+// Stripe webhook MUST come before express.json() for signature verification
+app.post(
+  '/api/transactions/stripe/webhook',
+  express.raw({ type: 'application/json' }),
+  handleStripeWebhook
+);
+
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'greenbasket-server' });
@@ -47,7 +57,12 @@ app.use('/api/auth', authRoutes);
 app.use('/api/products', productRoutes);
 app.use('/api/cart', cartRoutes);
 app.use('/api/orders', orderRoutes);
+app.use('/api/transactions', transactionRoutes);
 app.use('/api/chat', chatRoutes);
+
+app.use((_req, res) => {
+  res.status(404).json({ success: false, message: 'Route not found.' });
+});
 
 async function start(): Promise<void> {
   try {
