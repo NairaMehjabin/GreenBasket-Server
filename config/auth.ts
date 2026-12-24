@@ -5,11 +5,16 @@ import mongoose from "mongoose";
 
 type BetterAuthInstance = ReturnType<typeof betterAuth>;
 
-let cachedAuth: BetterAuthInstance | null = null;
-let authClient: MongoClient | null = null;
+const DEFAULT_DB_NAME = "greenbasket";
+const DEFAULT_CLIENT_URL = "http://localhost:3000";
+const DEFAULT_AUTH_URL = "http://localhost:5000";
 
-async function getAuthMongoClient(): Promise<MongoClient> {
-  if (authClient) return authClient;
+let cachedAuth: BetterAuthInstance | null = null;
+let clientPromise: Promise<MongoClient> | null = null;
+let warnedPartialGoogleConfig = false;
+
+function getMongoClient(): Promise<MongoClient> {
+  if (clientPromise) return clientPromise;
 
   const uri = process.env.MONGODB_URI;
   if (!uri) {
@@ -17,48 +22,78 @@ async function getAuthMongoClient(): Promise<MongoClient> {
   }
 
   const client = new MongoClient(uri);
-  await client.connect();
-  authClient = client;
-  return client;
+  clientPromise = client.connect().catch((err) => {
+    clientPromise = null;
+    throw err;
+  });
+
+  return clientPromise;
+}
+
+function getGoogleSocialProvider() {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+
+  if (clientId && clientSecret) {
+    return {
+      google: { clientId, clientSecret },
+    };
+  }
+
+  if ((clientId || clientSecret) && !warnedPartialGoogleConfig) {
+    warnedPartialGoogleConfig = true;
+    console.warn(
+      "[auth] Incomplete Google OAuth config: set both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET."
+    );
+  }
+
+  return undefined;
+}
+
+function parseTrustedOrigins(): string[] {
+  const origins = (process.env.CLIENT_URL || DEFAULT_CLIENT_URL)
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
+  const authUrl = (process.env.BETTER_AUTH_URL || DEFAULT_AUTH_URL).trim();
+  if (authUrl && !origins.includes(authUrl)) {
+    origins.push(authUrl);
+  }
+
+  return origins;
 }
 
 export async function getAuth(): Promise<BetterAuthInstance> {
   if (cachedAuth) return cachedAuth;
 
-  if (!mongoose.connection.db) {
+  const mongoDb = mongoose.connection.db;
+  if (!mongoDb) {
     throw new Error("MongoDB connection is not initialized yet.");
   }
 
-  const client = await getAuthMongoClient();
-  const dbName = mongoose.connection.db.databaseName || "greenbasket";
-  const db = client.db(dbName);
+  const secret = process.env.BETTER_AUTH_SECRET?.trim();
+  if (!secret || secret === "replace-with-a-long-random-hex-secret-at-least-32-chars") {
+    throw new Error("BETTER_AUTH_SECRET must be set to a strong random secret.");
+  }
 
-  const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
-  const allowedOrigins = clientUrl
-    .split(",")
-    .map((origin) => origin.trim())
-    .filter(Boolean);
+  const client = await getMongoClient();
+  const db = client.db(mongoDb.databaseName || DEFAULT_DB_NAME);
+  const socialProviders = getGoogleSocialProvider();
 
   cachedAuth = betterAuth({
-    baseURL: process.env.BETTER_AUTH_URL || "http://localhost:5000",
-    secret: process.env.BETTER_AUTH_SECRET || "dev-secret-change-me-in-prod",
+    baseURL: (process.env.BETTER_AUTH_URL || DEFAULT_AUTH_URL).replace(/\/+$/, ""),
+    basePath: "/api/auth",
+    secret,
     database: mongodbAdapter(db as never, {
       client: client as never,
       transaction: false,
     }),
-    trustedOrigins: allowedOrigins,
+    trustedOrigins: parseTrustedOrigins(),
     emailAndPassword: {
       enabled: true,
     },
-    socialProviders:
-      process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
-        ? {
-            google: {
-              clientId: process.env.GOOGLE_CLIENT_ID,
-              clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-            },
-          }
-        : undefined,
+    ...(socialProviders ? { socialProviders } : {}),
     user: {
       additionalFields: {
         role: {

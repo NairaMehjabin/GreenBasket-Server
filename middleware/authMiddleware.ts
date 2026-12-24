@@ -40,9 +40,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
 
     const email = String(session.user.email).toLowerCase().trim();
     const db = mongoose.connection.db;
-    const rawUser = db
-      ? await db.collection('user').findOne({ email })
-      : null;
+    const rawUser = db ? await db.collection('user').findOne({ email }) : null;
 
     if (rawUser && rawUser.banned === true) {
       res.status(403).json({ success: false, message: 'Account is suspended.' });
