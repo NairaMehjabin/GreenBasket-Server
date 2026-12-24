@@ -18,12 +18,12 @@ router.get('/analytics', requireAuth, requireAdmin, async (_req, res) => {
         .aggregate([
           {
             $addFields: {
-              roleNorm: { $toLower: { $trim: { input: { $ifNull: ['$role', 'customer'] } } } },
+              roleNorm: { $toLower: {$trim: { input: { $ifNull: ['$role', 'customer'] } } } },
             },
           },
           {
             $facet: {
-              customers: [{ $match: { roleNorm: 'customer' } }, { $count: 'count' }],
+              customers: [{ $match: { roleNorm: 'customer' } }, {$count: 'count' }],
               managers: [
                 {
                   $match: {
@@ -45,17 +45,14 @@ router.get('/analytics', requireAuth, requireAdmin, async (_req, res) => {
               total: [{ $count: 'count' }],
               stores: [
                 {
-                  $group: {
-                    _id: {
-                      $cond: [
-                        { $ifNull: ['$storeId', false] },
-                        { $toString: '$storeId' },
-                        { $toLower: { $trim: { input: { $ifNull: ['$storeName', ''] } } } },
-                      ],
+                  $project: {
+                    storeKey: {
+                      $toLower: {$trim: { input: { $ifNull: ['$storeName', ''] } } },
                     },
                   },
                 },
-                { $match: { _id: { $ne: '' } } },
+                { $match: { storeKey: {$ne: '' } } },
+                { $group: { _id: '$storeKey' } },
                 { $count: 'count' },
               ],
             },

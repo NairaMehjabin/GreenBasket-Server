@@ -13,12 +13,62 @@ function normalizeRole(input?: string): UserRole {
   return "customer";
 }
 
+function cleanPhotoValue(input: unknown): string | undefined {
+  if (typeof input !== "string") return undefined;
+  const trimmed = input.trim();
+  if (!trimmed || trimmed.includes("ui-avatars.com")) return "";
+  return trimmed;
+}
+
 async function getAuthApi() {
   const authInstance = await getAuth();
   if (!authInstance?.api) {
     throw new Error("Better Auth API failed to initialize.");
   }
   return authInstance.api;
+}
+
+async function getBetterAuthUserPhoto(email: string, authUserId?: string): Promise<string> {
+  const db = mongoose.connection.db;
+  if (!db) return "";
+
+  const normalizedEmail = email.toLowerCase().trim();
+  const clauses: Record<string, unknown>[] = [{ email: normalizedEmail }];
+  if (authUserId) {
+    clauses.push({ id: authUserId });
+    if (mongoose.Types.ObjectId.isValid(authUserId)) {
+      clauses.push({ _id: new mongoose.Types.ObjectId(authUserId) });
+    }
+  }
+
+  const authDoc = await db
+    .collection("user")
+    .findOne({ $or: clauses }, { projection: { image: 1, photoUrl: 1 } });
+
+  const raw =
+    (typeof authDoc?.image === "string" && authDoc.image.trim()) ||
+    (typeof authDoc?.photoUrl === "string" && authDoc.photoUrl.trim()) ||
+    "";
+
+  return raw.includes("ui-avatars.com") ? "" : raw;
+}
+
+async function resolvePhotoUrl(
+  profilePhoto?: string,
+  email?: string,
+  authUserId?: string,
+  sessionImage?: string
+): Promise<string> {
+  const direct = cleanPhotoValue(profilePhoto);
+  if (direct) return direct;
+
+  const fromSession = cleanPhotoValue(sessionImage);
+  if (fromSession) return fromSession;
+
+  if (email) {
+    return getBetterAuthUserPhoto(email, authUserId);
+  }
+  return "";
 }
 
 async function isAccountBlocked(email: string): Promise<boolean> {
@@ -34,9 +84,13 @@ async function isAccountBlocked(email: string): Promise<boolean> {
   return false;
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export async function registerUser(req: Request, res: Response) {
   try {
-    const { name, email, password, role, storeName, photoUrl } = req.body || {};
+    const { name, email, password, role, storeName, photoUrl, image } = req.body || {};
     if (!name || !email || !password) {
       return res.status(400).json({
         success: false,
@@ -46,6 +100,7 @@ export async function registerUser(req: Request, res: Response) {
 
     const normalizedEmail = String(email).trim().toLowerCase();
     const resolvedRole = normalizeRole(role);
+    const resolvedPhoto = cleanPhotoValue(photoUrl ?? image) || "";
     const api = await getAuthApi();
 
     const signUpRes = await api.signUpEmail({
@@ -53,7 +108,7 @@ export async function registerUser(req: Request, res: Response) {
         name: String(name).trim(),
         email: normalizedEmail,
         password: String(password),
-        ...(photoUrl ? { image: String(photoUrl).trim() } : {}),
+        ...(resolvedPhoto ? { image: resolvedPhoto } : {}),
         role: resolvedRole,
         storeName: resolvedRole === "manager" ? String(storeName || "").trim() : "",
       },
@@ -76,28 +131,42 @@ export async function registerUser(req: Request, res: Response) {
     }
 
     const authUserId = signUpPayload?.user?.id || "";
+    const trimmedName = String(name).trim();
+    const trimmedStore = resolvedRole === "manager" ? String(storeName || "").trim() : "";
 
     const profile = await User.findOneAndUpdate(
       { email: normalizedEmail },
       {
         $setOnInsert: {
-          authUserId,
-          name: String(name).trim(),
           email: normalizedEmail,
-          photoUrl: photoUrl ? String(photoUrl).trim() : "",
           role: resolvedRole,
-          storeName:
-            resolvedRole === "manager" ? String(storeName || "").trim() : "",
           isActive: true,
+        },
+        $set: {
+          ...(authUserId ? { authUserId } : {}),
+          name: trimmedName,
+          ...(resolvedPhoto ? { photoUrl: resolvedPhoto } : {}),
+          ...(trimmedStore ? { storeName: trimmedStore } : {}),
         },
       },
       { upsert: true, new: true }
     );
 
+    const db = mongoose.connection.db;
+    if (db && resolvedPhoto) {
+      await db
+        .collection("user")
+        .updateOne({ email: normalizedEmail }, { $set: { image: resolvedPhoto, updatedAt: new Date() } });
+    }
+
     return res.status(201).json({
       success: true,
       message: "Registered successfully.",
-      user: profile,
+      user: {
+        ...profile.toObject(),
+        photoUrl: profile.photoUrl || resolvedPhoto,
+        image: profile.photoUrl || resolvedPhoto,
+      },
     });
   } catch (err: unknown) {
     const anyErr = err as { status?: number; statusCode?: number; body?: { message?: string } };
@@ -154,7 +223,13 @@ export async function loginUser(req: Request, res: Response) {
       });
     }
 
-    const profile = await User.findOne({ email: normalizedEmail });
+    const profile = await User.findOne({ email: normalizedEmail }).lean();
+    const photoUrl = await resolvePhotoUrl(
+      profile?.photoUrl,
+      normalizedEmail,
+      profile?.authUserId || payload?.user?.id,
+      payload?.user?.image
+    );
 
     return res.status(200).json({
       success: true,
@@ -162,7 +237,8 @@ export async function loginUser(req: Request, res: Response) {
         id: profile?._id || payload?.user?.id,
         name: profile?.name || payload?.user?.name,
         email: profile?.email || payload?.user?.email,
-        photoUrl: profile?.photoUrl || payload?.user?.image || "",
+        photoUrl,
+        image: photoUrl,
         role: profile?.role || "customer",
         storeName: profile?.storeName || "",
       },
@@ -189,7 +265,13 @@ export async function getCurrentSession(req: Request, res: Response) {
       return res.status(403).json({ success: false, user: null, message: "Account is blocked." });
     }
 
-    const profile = await User.findOne({ email });
+    const profile = await User.findOne({ email }).lean();
+    const photoUrl = await resolvePhotoUrl(
+      profile?.photoUrl,
+      email,
+      profile?.authUserId || session.user.id,
+      session.user.image
+    );
 
     return res.status(200).json({
       success: true,
@@ -198,7 +280,8 @@ export async function getCurrentSession(req: Request, res: Response) {
         id: profile?._id || session.user.id,
         name: profile?.name || session.user.name,
         email: session.user.email,
-        photoUrl: profile?.photoUrl || session.user.image || "",
+        photoUrl,
+        image: photoUrl,
         role: profile?.role || "customer",
         storeName: profile?.storeName || "",
         isActive: profile?.isActive ?? true,
@@ -226,15 +309,35 @@ export async function logoutUser(req: Request, res: Response) {
 
 export async function getUserProfileById(req: Request, res: Response) {
   try {
-    const { id } = req.params;
-    const query = mongoose.Types.ObjectId.isValid(id)
-      ? { $or: [{ _id: id }, { authUserId: id }] }
-      : { authUserId: id };
+    const rawId = decodeURIComponent(String(req.params.id || "")).trim();
+    if (!rawId) {
+      return res.status(400).json({ success: false, message: "Invalid user identifier." });
+    }
 
-    const profile = await User.findOne(query).lean();
+    const idFilter = mongoose.Types.ObjectId.isValid(rawId)
+      ? { $or: [{ _id: rawId }, { authUserId: rawId }] }
+      : { authUserId: rawId };
+
+    let profile = await User.findOne(idFilter).lean();
+
+    if (!profile) {
+      const safeStore = escapeRegex(rawId);
+      profile = await User.findOne({
+        storeName: { $regex: `^${safeStore}$`, $options: "i" },
+      })
+        .sort({ role: -1 })
+        .lean();
+    }
+
     if (!profile) {
       return res.status(404).json({ success: false, message: "User not found." });
     }
+
+    const photoUrl = await resolvePhotoUrl(
+      profile.photoUrl,
+      profile.email,
+      profile.authUserId
+    );
 
     return res.status(200).json({
       success: true,
@@ -243,7 +346,8 @@ export async function getUserProfileById(req: Request, res: Response) {
         authUserId: profile.authUserId || "",
         name: profile.name,
         email: profile.email,
-        photoUrl: profile.photoUrl || "",
+        photoUrl,
+        image: photoUrl,
         role: profile.role,
         storeName: profile.storeName || "",
         isActive: profile.isActive,
@@ -251,6 +355,47 @@ export async function getUserProfileById(req: Request, res: Response) {
     });
   } catch {
     return res.status(400).json({ success: false, message: "Invalid user identifier." });
+  }
+}
+
+export async function getManagerByStoreName(req: Request, res: Response) {
+  try {
+    const storeName = String(req.query.storeName || "").trim();
+    if (!storeName) {
+      return res.status(400).json({ success: false, message: "storeName is required." });
+    }
+
+    const safe = escapeRegex(storeName);
+    const manager = await User.findOne({
+      storeName: { $regex: `^${safe}$`, $options: "i" },
+    })
+      .sort({ role: -1 })
+      .lean();
+
+    if (!manager) {
+      return res.status(404).json({ success: false, message: "Store profile not found." });
+    }
+
+    const photoUrl = await resolvePhotoUrl(
+      manager.photoUrl,
+      manager.email,
+      manager.authUserId
+    );
+
+    return res.status(200).json({
+      success: true,
+      user: {
+        id: String(manager._id),
+        authUserId: manager.authUserId || "",
+        name: manager.name,
+        photoUrl,
+        image: photoUrl,
+        storeName: manager.storeName || storeName,
+        role: manager.role,
+      },
+    });
+  } catch {
+    return res.status(500).json({ success: false, message: "Failed to lookup store profile." });
   }
 }
 
@@ -265,13 +410,8 @@ export async function updateUserProfile(req: Request, res: Response) {
       return res.status(401).json({ success: false, message: "Unauthorized." });
     }
 
-    const { name, photoUrl, image } = req.body || {};
-    const nextPhotoUrl =
-      typeof photoUrl === "string"
-        ? photoUrl.trim()
-        : typeof image === "string"
-          ? image.trim()
-          : undefined;
+    const { name, storeName, photoUrl, image } = req.body || {};
+    const nextPhotoUrl = cleanPhotoValue(photoUrl !== undefined ? photoUrl : image);
 
     const updates: Record<string, unknown> = {};
     const authUpdates: Record<string, unknown> = { updatedAt: new Date() };
@@ -279,6 +419,9 @@ export async function updateUserProfile(req: Request, res: Response) {
     if (typeof name === "string" && name.trim()) {
       updates.name = name.trim();
       authUpdates.name = name.trim();
+    }
+    if (typeof storeName === "string") {
+      updates.storeName = storeName.trim();
     }
     if (nextPhotoUrl !== undefined) {
       updates.photoUrl = nextPhotoUrl;
@@ -288,30 +431,37 @@ export async function updateUserProfile(req: Request, res: Response) {
     const email = session.user.email.toLowerCase();
     const updated = await User.findOneAndUpdate(
       { email },
-      { $set: updates },
-      { new: true }
+      {
+        $setOnInsert: { email, role: "customer", isActive: true },
+        $set: { ...updates, authUserId: session.user.id },
+      },
+      { upsert: true, new: true }
     ).lean();
-
-    if (!updated) {
-      return res.status(404).json({ success: false, message: "Profile not found." });
-    }
 
     const db = mongoose.connection.db;
     if (db && Object.keys(authUpdates).length > 1) {
       await db.collection("user").updateOne({ email }, { $set: authUpdates });
     }
 
+    const resolvedPhoto = await resolvePhotoUrl(
+      updated?.photoUrl,
+      email,
+      session.user.id,
+      nextPhotoUrl
+    );
+
     return res.status(200).json({
       success: true,
       user: {
-        id: String(updated._id),
-        authUserId: updated.authUserId || session.user.id,
-        name: updated.name,
-        email: updated.email,
-        photoUrl: updated.photoUrl || "",
-        role: updated.role,
-        storeName: updated.storeName || "",
-        isActive: updated.isActive,
+        id: String(updated?._id || session.user.id),
+        authUserId: updated?.authUserId || session.user.id,
+        name: updated?.name || session.user.name,
+        email,
+        photoUrl: resolvedPhoto,
+        image: resolvedPhoto,
+        role: updated?.role || "customer",
+        storeName: updated?.storeName || "",
+        isActive: updated?.isActive ?? true,
       },
     });
   } catch (err) {

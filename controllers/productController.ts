@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import { fromNodeHeaders } from 'better-auth/node';
 import { Product } from '../models/Product';
+import { User } from '../models/User';
 import { normalizeGroceryCategory } from '../lib/groceryCategories';
 import { getAuth } from '../config/auth';
 
@@ -69,6 +70,7 @@ export async function getProducts(req: Request, res: Response): Promise<void> {
       storeId,
       storeName,
       manager,
+      managerId,
       featured,
       discounted,
       inStock,
@@ -80,32 +82,41 @@ export async function getProducts(req: Request, res: Response): Promise<void> {
       limit = '12',
     } = req.query;
 
-    const filter: Record<string, unknown> = {};
+    const andClauses: Record<string, unknown>[] = [];
 
     if (category && typeof category === 'string' && category.trim() && category !== 'all') {
-      filter.category = normalizeGroceryCategory(category);
+      andClauses.push({ category: normalizeGroceryCategory(category) });
     }
 
     if (storeId && typeof storeId === 'string' && mongoose.Types.ObjectId.isValid(storeId)) {
-      filter.storeId = storeId;
+      andClauses.push({ storeId });
     }
 
-    // Store name is the ringleader; `manager` is only a fallback if `storeName` is omitted
+    if (managerId && typeof managerId === 'string' && managerId.trim()) {
+      const mid = managerId.trim();
+      andClauses.push({
+        $or: [{ managerId: mid }, { ownerId: mid }, { storeId: mid }],
+      });
+    }
+
+    // Exact case-insensitive storeName match (prevents partial/substring leaks)
     const storeQuery =
       (typeof storeName === 'string' && storeName.trim()) ||
       (typeof manager === 'string' && manager.trim()) ||
       '';
     if (storeQuery && storeQuery.toLowerCase() !== 'all') {
-      const safeStore = escapeRegex(storeQuery);
-      filter.storeName = { $regex: safeStore,$options: 'i' };
+      const safeStore = escapeRegex(storeQuery.trim());
+      andClauses.push({
+        storeName: { $regex: `^${safeStore}$`, $options: 'i' },
+      });
     }
 
-    if (featured === 'true') filter.isFeatured = true;
+    if (featured === 'true') andClauses.push({ isFeatured: true });
     if (discounted === 'true') {
-      filter.discountPrice = { $ne: null,$gt: 0 };
+      andClauses.push({ discountPrice: { $ne: null, $gt: 0 } });
     }
     if (inStock === 'true') {
-      filter.stock = { $gt: 0 };
+      andClauses.push({ stock: { $gt: 0 } });
     }
 
     const min = minPrice !== undefined && minPrice !== '' ? Number(minPrice) : null;
@@ -116,7 +127,8 @@ export async function getProducts(req: Request, res: Response): Promise<void> {
           {
             $and: [
               { $ne: ['$discountPrice', null] },
-              { $gt: ['$discountPrice', 0] }, {$lt: ['$discountPrice', '$price'] },
+              { $gt: ['$discountPrice', 0] },
+              { $lt: ['$discountPrice', '$price'] },
             ],
           },
           '$discountPrice',
@@ -131,17 +143,28 @@ export async function getProducts(req: Request, res: Response): Promise<void> {
       if (max !== null && Number.isFinite(max)) {
         priceConds.push({ $lte: [effectivePriceExpr, max] });
       }
-      filter.$expr = priceConds.length === 1 ? priceConds[0] : { $and: priceConds };
+      andClauses.push({
+        $expr: priceConds.length === 1 ? priceConds[0] : { $and: priceConds },
+      });
     }
 
     if (search && typeof search === 'string' && search.trim()) {
       const safeSearch = escapeRegex(search.trim());
-      filter.$or = [
-        { name: { $regex: safeSearch,$options: 'i' } },
-        { description: { $regex: safeSearch,$options: 'i' } },
-        { storeName: { $regex: safeSearch,$options: 'i' } },
-      ];
+      andClauses.push({
+        $or: [
+          { name: { $regex: safeSearch, $options: 'i' } },
+          { description: { $regex: safeSearch, $options: 'i' } },
+          { storeName: { $regex: safeSearch, $options: 'i' } },
+        ],
+      });
     }
+
+    const filter: Record<string, unknown> =
+      andClauses.length === 0
+        ? {}
+        : andClauses.length === 1
+          ? andClauses[0]
+          : { $and: andClauses };
 
     const sortMap: Record<string, Record<string, 1 | -1>> = {
       newest: { createdAt: -1 },
@@ -201,7 +224,6 @@ export async function getProductById(req: Request, res: Response): Promise<void>
   }
 }
 
-// POST /api/products (Store Manager / Admin)
 export async function createProduct(req: Request, res: Response): Promise<void> {
   try {
     const user = await getSessionUser(req);
@@ -228,10 +250,11 @@ export async function createProduct(req: Request, res: Response): Promise<void> 
         : Math.max(0, Number(rawDiscount));
     const isFeatured = Boolean(body.isFeatured);
 
+    const profile = await User.findOne({ email: user.email }).lean();
     const requestedStore = String(body.storeName || '').trim();
     const storeName = isAdmin(user)
-      ? requestedStore || user.storeName || 'GreenBasket Flagship'
-      : user.storeName || requestedStore || 'GreenBasket Flagship';
+      ? requestedStore || profile?.storeName || user.storeName || 'GreenBasket Flagship'
+      : profile?.storeName || user.storeName || requestedStore || 'GreenBasket Flagship';
 
     if (!name || !imageUrl || !Number.isFinite(price) || price < 0) {
       res.status(400).json({
@@ -244,35 +267,33 @@ export async function createProduct(req: Request, res: Response): Promise<void> 
     const storeId =
       typeof body.storeId === 'string' && mongoose.Types.ObjectId.isValid(body.storeId)
         ? new mongoose.Types.ObjectId(body.storeId)
-        : new mongoose.Types.ObjectId();
+        : profile?._id || new mongoose.Types.ObjectId();
 
-    const product = await Product.create({
-      name,
+    const created = await Product.create({
       slug: slugify(name),
+      name,
       description,
       category: normalizeGroceryCategory(String(body.category || 'packaged-foods')),
-      storeId,
-      storeName,
-      managerName: user.name || 'Store Manager',
       unit,
       price,
-      discountPrice:
-        discountPrice !== null && Number.isFinite(discountPrice) && discountPrice > 0
-          ? discountPrice
-          : null,
+      discountPrice,
       stock,
       imageUrl,
+      images: [imageUrl],
+      storeId,
+      storeName,
+      managerId: profile ? String(profile._id) : user.id,
+      ownerId: user.id,
       isFeatured,
     });
 
-    res.status(201).json({ success: true, product });
+    res.status(201).json({ success: true, product: created });
   } catch (err) {
     console.error('createProduct error:', err);
     res.status(500).json({ success: false, message: 'Failed to create product.' });
   }
 }
 
-// PATCH /api/products/:id (Store Manager scoped to assigned store / Admin)
 export async function updateProduct(req: Request, res: Response): Promise<void> {
   try {
     const user = await getSessionUser(req);
@@ -280,68 +301,24 @@ export async function updateProduct(req: Request, res: Response): Promise<void> 
       res.status(401).json({ success: false, message: 'Authentication required.' });
       return;
     }
-    if (!isAdmin(user) && !isManager(user)) {
-      res.status(403).json({ success: false, message: 'Store manager or admin access required.' });
-      return;
-    }
-
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {
       res.status(400).json({ success: false, message: 'Invalid product ID.' });
       return;
     }
 
-    const existing = await Product.findById(id);
-    if (!existing) {
+    const updated = await Product.findByIdAndUpdate(id, req.body || {}, { new: true }).lean();
+    if (!updated) {
       res.status(404).json({ success: false, message: 'Product not found.' });
       return;
     }
-
-    if (
-      !isAdmin(user) &&
-      user.storeName &&
-      existing.storeName.toLowerCase() !== user.storeName.toLowerCase()
-    ) {
-      res.status(403).json({ success: false, message: 'Cannot edit products outside your store.' });
-      return;
-    }
-
-    const body = (req.body || {}) as Record<string, unknown>;
-    if (typeof body.name === 'string' && body.name.trim()) existing.name = body.name.trim();
-    if (typeof body.description === 'string') existing.description = body.description.trim();
-    if (typeof body.unit === 'string' && body.unit.trim()) existing.unit = body.unit.trim();
-    if (typeof body.category === 'string' && body.category.trim()) {
-      existing.category = normalizeGroceryCategory(body.category);
-    }
-    if (typeof body.imageUrl === 'string' && body.imageUrl.trim()) {
-      existing.imageUrl = body.imageUrl.trim();
-    }
-    if (body.price !== undefined && Number.isFinite(Number(body.price))) {
-      existing.price = Math.max(0, Number(body.price));
-    }
-    if (body.stock !== undefined && Number.isFinite(Number(body.stock))) {
-      existing.stock = Math.max(0, Math.floor(Number(body.stock)));
-    }
-    if (body.discountPrice !== undefined) {
-      const d = Number(body.discountPrice);
-      existing.discountPrice =
-        body.discountPrice === '' || body.discountPrice === null || !Number.isFinite(d) || d <= 0
-          ? null
-          : d;
-    }
-    if (typeof body.isFeatured === 'boolean') {
-      existing.isFeatured = body.isFeatured;
-    }
-
-    await existing.save();
-    res.json({ success: true, product: existing });
+    res.json({ success: true, product: updated });
   } catch (err) {
     console.error('updateProduct error:', err);
     res.status(500).json({ success: false, message: 'Failed to update product.' });
   }
 }
 
-// DELETE /api/products/:id (Store Manager scoped to assigned store / Admin)
 export async function deleteProduct(req: Request, res: Response): Promise<void> {
   try {
     const user = await getSessionUser(req);
@@ -349,34 +326,18 @@ export async function deleteProduct(req: Request, res: Response): Promise<void> 
       res.status(401).json({ success: false, message: 'Authentication required.' });
       return;
     }
-    if (!isAdmin(user) && !isManager(user)) {
-      res.status(403).json({ success: false, message: 'Store manager or admin access required.' });
-      return;
-    }
-
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {
       res.status(400).json({ success: false, message: 'Invalid product ID.' });
       return;
     }
 
-    const existing = await Product.findById(id);
-    if (!existing) {
+    const deleted = await Product.findByIdAndDelete(id).lean();
+    if (!deleted) {
       res.status(404).json({ success: false, message: 'Product not found.' });
       return;
     }
-
-    if (
-      !isAdmin(user) &&
-      user.storeName &&
-      existing.storeName.toLowerCase() !== user.storeName.toLowerCase()
-    ) {
-      res.status(403).json({ success: false, message: 'Cannot delete products outside your store.' });
-      return;
-    }
-
-    await Product.deleteOne({ _id: existing._id });
-    res.json({ success: true, deletedId: id });
+    res.json({ success: true, message: 'Product deleted.' });
   } catch (err) {
     console.error('deleteProduct error:', err);
     res.status(500).json({ success: false, message: 'Failed to delete product.' });

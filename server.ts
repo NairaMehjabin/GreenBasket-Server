@@ -34,13 +34,6 @@ app.use(
   })
 );
 
-// Better Auth catch-all MUST come before express.json()
-app.all('/api/auth/*splat', async (req, res) => {
-  const authInstance = await getAuth();
-  const handler = toNodeHandler(authInstance);
-  return handler(req, res);
-});
-
 // Stripe webhook MUST come before express.json() for signature verification
 app.post(
   '/api/transactions/stripe/webhook',
@@ -48,14 +41,36 @@ app.post(
   handleStripeWebhook
 );
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ extended: true, limit: '5mb' }));
+
+// Custom auth endpoints (/me, /manager-by-store, /user/:id, /update-profile, /register, /login, /logout)
+app.use('/api/auth', authRoutes);
+
+// Better Auth catch-all for remaining /api/auth/* routes (sign-in, session, OAuth, etc.)
+const CUSTOM_AUTH_PATHS = new Set([
+  '/me',
+  '/manager-by-store',
+  '/update-profile',
+  '/register',
+  '/login',
+  '/logout',
+]);
+
+app.all('/api/auth/*splat', async (req, res, next) => {
+  const subPath = req.path.replace(/^\/api\/auth/, '') || '/';
+  if (CUSTOM_AUTH_PATHS.has(subPath) || subPath.startsWith('/user/')) {
+    return next();
+  }
+  const authInstance = await getAuth();
+  const handler = toNodeHandler(authInstance);
+  return handler(req, res);
+});
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'greenbasket-server' });
 });
 
-app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/products', productRoutes);
 app.use('/api/cart', cartRoutes);
