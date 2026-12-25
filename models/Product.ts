@@ -3,7 +3,7 @@ import {
   GROCERY_CATEGORY_KEYS,
   type GroceryCategoryKey,
   normalizeGroceryCategory,
-} from '../lib/groceryCategories.ts';
+} from '../lib/groceryCategories';
 
 export interface IProduct extends Document {
   name: string;

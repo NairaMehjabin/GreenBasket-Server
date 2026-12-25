@@ -1,15 +1,13 @@
-import { betterAuth } from "better-auth";
+import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { MongoClient } from "mongodb";
 import mongoose from "mongoose";
-
-type BetterAuthInstance = ReturnType<typeof betterAuth>;
 
 const DEFAULT_DB_NAME = "greenbasket";
 const DEFAULT_CLIENT_URL = "http://localhost:3000";
 const DEFAULT_AUTH_URL = "http://localhost:5000";
 
-let cachedAuth: BetterAuthInstance | null = null;
+let cachedAuth: ReturnType<typeof betterAuth> | null = null;
 let clientPromise: Promise<MongoClient> | null = null;
 let warnedPartialGoogleConfig = false;
 
@@ -64,7 +62,7 @@ function parseTrustedOrigins(): string[] {
   return origins;
 }
 
-export async function getAuth(): Promise<BetterAuthInstance> {
+export async function getAuth() {
   if (cachedAuth) return cachedAuth;
 
   const mongoDb = mongoose.connection.db;
@@ -81,7 +79,7 @@ export async function getAuth(): Promise<BetterAuthInstance> {
   const db = client.db(mongoDb.databaseName || DEFAULT_DB_NAME);
   const socialProviders = getGoogleSocialProvider();
 
-  cachedAuth = betterAuth({
+  const authOptions: BetterAuthOptions = {
     baseURL: (process.env.BETTER_AUTH_URL || DEFAULT_AUTH_URL).replace(/\/+$/, ""),
     basePath: "/api/auth",
     secret,
@@ -110,7 +108,8 @@ export async function getAuth(): Promise<BetterAuthInstance> {
         },
       },
     },
-  });
+  };
 
+  cachedAuth = betterAuth(authOptions);
   return cachedAuth;
 }

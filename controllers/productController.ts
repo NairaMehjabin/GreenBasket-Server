@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import mongoose from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import { fromNodeHeaders } from 'better-auth/node';
 import { Product } from '../models/Product';
 import { User } from '../models/User';
@@ -12,6 +12,16 @@ interface SessionUser {
   name?: string;
   role?: string;
   storeName?: string;
+}
+
+interface LeanUserProfile {
+  _id?: Types.ObjectId | string;
+  storeName?: string;
+}
+
+function getParam(value: string | string[] | undefined): string {
+  if (Array.isArray(value)) return value[0] ?? '';
+  return value ?? '';
 }
 
 function escapeRegex(input: string): string {
@@ -205,7 +215,7 @@ export async function getProducts(req: Request, res: Response): Promise<void> {
 
 export async function getProductById(req: Request, res: Response): Promise<void> {
   try {
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     if (!mongoose.Types.ObjectId.isValid(id)) {
       res.status(400).json({ message: 'Invalid product ID' });
       return;
@@ -250,7 +260,7 @@ export async function createProduct(req: Request, res: Response): Promise<void> 
         : Math.max(0, Number(rawDiscount));
     const isFeatured = Boolean(body.isFeatured);
 
-    const profile = await User.findOne({ email: user.email }).lean();
+    const profile = (await User.findOne({ email: user.email }).lean()) as LeanUserProfile | null;
     const requestedStore = String(body.storeName || '').trim();
     const storeName = isAdmin(user)
       ? requestedStore || profile?.storeName || user.storeName || 'GreenBasket Flagship'
@@ -282,7 +292,7 @@ export async function createProduct(req: Request, res: Response): Promise<void> 
       images: [imageUrl],
       storeId,
       storeName,
-      managerId: profile ? String(profile._id) : user.id,
+      managerId: profile?._id ? String(profile._id) : user.id,
       ownerId: user.id,
       isFeatured,
     });
@@ -301,7 +311,7 @@ export async function updateProduct(req: Request, res: Response): Promise<void> 
       res.status(401).json({ success: false, message: 'Authentication required.' });
       return;
     }
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     if (!mongoose.Types.ObjectId.isValid(id)) {
       res.status(400).json({ success: false, message: 'Invalid product ID.' });
       return;
@@ -326,7 +336,7 @@ export async function deleteProduct(req: Request, res: Response): Promise<void> 
       res.status(401).json({ success: false, message: 'Authentication required.' });
       return;
     }
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     if (!mongoose.Types.ObjectId.isValid(id)) {
       res.status(400).json({ success: false, message: 'Invalid product ID.' });
       return;

@@ -1,8 +1,25 @@
 import { Request, Response } from 'express';
-import mongoose from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import { fromNodeHeaders } from 'better-auth/node';
 import { getAuth } from '../config/auth';
 import { User, UserRole } from '../models/User';
+
+interface LeanUserProfile {
+  _id?: Types.ObjectId | string;
+  authUserId?: string;
+  name?: string;
+  email?: string;
+  photoUrl?: string;
+  role?: UserRole | string;
+  storeName?: string;
+  isActive?: boolean;
+  createdAt?: Date;
+}
+
+function getParam(value: string | string[] | undefined): string {
+  if (Array.isArray(value)) return value[0] ?? '';
+  return value ?? '';
+}
 
 function normalizeRole(input?: unknown): UserRole {
   const val = String(input || 'customer').toLowerCase().trim();
@@ -25,7 +42,7 @@ async function getAdminContext(req: Request, res: Response): Promise<{ email: st
   }
 
   const email = session.user.email.toLowerCase().trim();
-  const profile = await User.findOne({ email }).lean();
+  const profile = (await User.findOne({ email }).lean()) as LeanUserProfile | null;
   const authRole = (session.user as unknown as { role?: string }).role;
   const effectiveRole = normalizeRole(profile?.role || authRole);
 
@@ -44,7 +61,7 @@ export async function listUsers(req: Request, res: Response) {
 
     const db = mongoose.connection.db;
     const authDocs = db ? await db.collection('user').find({}).toArray() : [];
-    const profileDocs = await User.find({}).lean();
+    const profileDocs = (await User.find({}).lean()) as LeanUserProfile[];
 
     const merged = new Map<
       string,
@@ -155,7 +172,7 @@ export async function updateUserActive(req: Request, res: Response) {
     const adminCtx = await getAdminContext(req, res);
     if (!adminCtx) return;
 
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     const { isActive, email } = req.body || {};
     if (typeof isActive !== 'boolean') {
       return res.status(400).json({ success: false, message: 'isActive must be boolean.' });
@@ -206,7 +223,7 @@ export async function updateUserRole(req: Request, res: Response) {
     const adminCtx = await getAdminContext(req, res);
     if (!adminCtx) return;
 
-    const { id } = req.params;
+    const id = getParam(req.params.id);
     const { role, storeName, email } = req.body || {};
     const nextRole = normalizeRole(role);
 

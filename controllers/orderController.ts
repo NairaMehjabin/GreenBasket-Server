@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import crypto from 'crypto';
-import mongoose from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import { fromNodeHeaders } from 'better-auth/node';
 import { Order, type OrderStatus, type PaymentMethod } from '../models/Order';
 import { Transaction } from '../models/Transaction';
@@ -25,6 +25,16 @@ interface OrderLineItem {
   price: number;
   qty: number;
   image?: string;
+}
+
+interface LeanProductStore {
+  _id: Types.ObjectId | string;
+  storeName?: string;
+}
+
+function getParam(value: string | string[] | undefined): string {
+  if (Array.isArray(value)) return value[0] ?? '';
+  return value ?? '';
 }
 
 function extractStoreName(raw: Record<string, unknown>): string {
@@ -68,7 +78,10 @@ function toSummaryStatus(order: {
 }
 
 function serializeOrder<T extends { toObject?: () => Record<string, unknown> }>(order: T) {
-  const plain = typeof order.toObject === 'function' ? order.toObject() : (order as Record<string, unknown>);
+  const plain =
+    typeof order.toObject === 'function'
+      ? order.toObject()
+      : (order as Record<string, unknown>);
   return {
     ...plain,
     displayStatus: toSummaryStatus({
@@ -147,9 +160,9 @@ async function managerOwnsOrderItems(
 
   const dbProducts =
     productIds.length > 0
-      ? await Product.find({ _id: { $in: productIds } })
+      ? ((await Product.find({ _id: { $in: productIds } })
           .select('storeName')
-          .lean()
+          .lean()) as LeanProductStore[])
       : [];
   const dbStoreMap = new Map(
     dbProducts.map((p) => [String(p._id), String(p.storeName || '').trim().toLowerCase()])
@@ -213,7 +226,9 @@ async function decrementStockForItems(items: OrderLineItem[]): Promise<{
 
     if (!updated) {
       for (const prev of applied) {
-        await Product.findByIdAndUpdate(prev.productId, { $inc: { stock: prev.qty } }).catch(() => {});
+        await Product.findByIdAndUpdate(prev.productId, { $inc: { stock: prev.qty } }).catch(
+          () => {}
+        );
       }
       return {
         ok: false,
@@ -259,7 +274,9 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
   try {
     const sessionUser = await getSessionUser(req);
     if (!sessionUser) {
-      res.status(401).json({ success: false, message: 'Authentication required to place an order.' });
+      res
+        .status(401)
+        .json({ success: false, message: 'Authentication required to place an order.' });
       return;
     }
 
@@ -396,7 +413,9 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
     res.status(201).json({ success: true, order: serializeOrder(order), transactionId: txnCode });
   } catch (err) {
     for (const prev of appliedStock) {
-      await Product.findByIdAndUpdate(prev.productId, { $inc: { stock: prev.qty } }).catch(() => {});
+      await Product.findByIdAndUpdate(prev.productId, { $inc: { stock: prev.qty } }).catch(
+        () => {}
+      );
     }
     console.error('createOrder error:', err);
     res.status(500).json({ success: false, message: 'Failed to create order.' });
@@ -491,7 +510,7 @@ export async function getOrdersByUserEmail(req: Request, res: Response): Promise
       return;
     }
 
-    const requestedEmail = decodeURIComponent(req.params.email || '').toLowerCase().trim();
+    const requestedEmail = decodeURIComponent(getParam(req.params.email)).toLowerCase().trim();
     if (!isStaff(sessionUser) && requestedEmail !== sessionUser.email) {
       res.status(403).json({ success: false, message: 'You can only view your own orders.' });
       return;
@@ -556,14 +575,16 @@ export async function getOrderById(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const order = await findOrderByIdOrCode(req.params.id);
+    const order = await findOrderByIdOrCode(getParam(req.params.id));
     if (!order) {
       res.status(404).json({ success: false, message: 'Order not found.' });
       return;
     }
 
     if (!canAccessOrder(order, sessionUser)) {
-      res.status(403).json({ success: false, message: 'You do not have permission to view this order.' });
+      res
+        .status(403)
+        .json({ success: false, message: 'You do not have permission to view this order.' });
       return;
     }
 
@@ -583,7 +604,7 @@ export async function cancelOrder(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const order = await findOrderByIdOrCode(req.params.id);
+    const order = await findOrderByIdOrCode(getParam(req.params.id));
     if (!order) {
       res.status(404).json({ success: false, message: 'Order not found.' });
       return;
@@ -637,7 +658,7 @@ export async function updateOrderStatus(req: Request, res: Response): Promise<vo
       return;
     }
 
-    const order = await findOrderByIdOrCode(req.params.id);
+    const order = await findOrderByIdOrCode(getParam(req.params.id));
     if (!order) {
       res.status(404).json({ success: false, message: 'Order not found.' });
       return;
@@ -727,7 +748,10 @@ export async function updateOrderStatus(req: Request, res: Response): Promise<vo
     order.orderStatus = nextStatus;
     if (nextStatus === 'pending') {
       order.riderProgress = 0;
-    } else if (typeof req.body?.riderProgress === 'number' && Number.isFinite(req.body.riderProgress)) {
+    } else if (
+      typeof req.body?.riderProgress === 'number' &&
+      Number.isFinite(req.body.riderProgress)
+    ) {
       order.riderProgress = Math.max(0, Math.min(100, req.body.riderProgress));
     } else {
       order.riderProgress = STATUS_PROGRESS_MAP[nextStatus];
@@ -750,7 +774,7 @@ export async function deleteOrder(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const order = await findOrderByIdOrCode(req.params.id);
+    const order = await findOrderByIdOrCode(getParam(req.params.id));
     if (!order) {
       res.status(404).json({ success: false, message: 'Order not found.' });
       return;
@@ -819,7 +843,7 @@ export async function completeOrderDelivery(req: Request, res: Response): Promis
       return;
     }
 
-    const order = await findOrderByIdOrCode(req.params.id);
+    const order = await findOrderByIdOrCode(getParam(req.params.id));
     if (!order) {
       res.status(404).json({ success: false, message: 'Order not found.' });
       return;

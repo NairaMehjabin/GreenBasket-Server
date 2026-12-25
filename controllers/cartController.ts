@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import mongoose from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import { Product } from '../models/Product';
 
 // Lightweight in-memory/session-keyed cart store until you add a Cart Mongoose model.
@@ -14,11 +14,22 @@ interface CartItemEntry {
   qty: number;
 }
 
+interface LeanProduct {
+  _id: Types.ObjectId | string;
+  name: string;
+  storeName?: string;
+  unit?: string;
+  price: number;
+  discountPrice?: number | null;
+  stock: number;
+  imageUrl?: string;
+}
+
 const carts = new Map<string, CartItemEntry[]>();
 
 function getCartKey(req: Request): string {
   const headerUser = req.header('x-user-id') || req.header('x-user-email');
-  const bodyUser = (req.body as { userEmail?: string; userId?: string } | undefined);
+  const bodyUser = req.body as { userEmail?: string; userId?: string } | undefined;
   return (
     headerUser ||
     bodyUser?.userId ||
@@ -51,7 +62,7 @@ export async function addCartItem(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const product = await Product.findById(pid).lean();
+    const product = (await Product.findById(pid).lean()) as LeanProduct | null;
     if (!product) {
       res.status(404).json({ success: false, message: 'Product not found' });
       return;

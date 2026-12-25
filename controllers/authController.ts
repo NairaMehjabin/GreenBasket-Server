@@ -1,8 +1,42 @@
 import { Request, Response } from "express";
 import { fromNodeHeaders } from "better-auth/node";
-import mongoose from "mongoose";
+import mongoose, { Types } from "mongoose";
 import { getAuth } from "../config/auth";
 import { User, UserRole } from "../models/User";
+
+interface LeanUserProfile {
+  _id?: Types.ObjectId | string;
+  authUserId?: string;
+  name?: string;
+  email?: string;
+  photoUrl?: string;
+  role?: UserRole | string;
+  storeName?: string;
+  isActive?: boolean;
+}
+
+interface WebResponseLike {
+  ok: boolean;
+  status: number;
+  headers: { get(name: string): string | null };
+  json(): Promise<unknown>;
+}
+
+interface AuthSignUpPayload {
+  user?: { id?: string };
+  message?: string;
+}
+
+function isWebResponseLike(value: unknown): value is WebResponseLike {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Partial<WebResponseLike>;
+  return (
+    typeof candidate.headers?.get === "function" &&
+    typeof candidate.json === "function" &&
+    typeof candidate.ok === "boolean" &&
+    typeof candidate.status === "number"
+  );
+}
 
 function normalizeRole(input?: string): UserRole {
   const val = (input || "").toLowerCase();
@@ -73,7 +107,7 @@ async function resolvePhotoUrl(
 
 async function isAccountBlocked(email: string): Promise<boolean> {
   const normalized = email.toLowerCase().trim();
-  const profile = await User.findOne({ email: normalized }).lean();
+  const profile = (await User.findOne({ email: normalized }).lean()) as LeanUserProfile | null;
   if (profile && profile.isActive === false) return true;
 
   const db = mongoose.connection.db;
@@ -103,7 +137,8 @@ export async function registerUser(req: Request, res: Response) {
     const resolvedPhoto = cleanPhotoValue(photoUrl ?? image) || "";
     const api = await getAuthApi();
 
-    const signUpRes = await api.signUpEmail({
+    type SignUpInput = Parameters<typeof api.signUpEmail>[0];
+    const signUpInput = {
       body: {
         name: String(name).trim(),
         email: normalizedEmail,
@@ -114,20 +149,33 @@ export async function registerUser(req: Request, res: Response) {
       },
       headers: fromNodeHeaders(req.headers),
       asResponse: true,
-    });
+    } as SignUpInput;
 
-    const setCookie = signUpRes.headers.get("set-cookie");
-    if (setCookie) {
-      res.setHeader("Set-Cookie", setCookie);
-    }
+    const signUpResult: unknown = await api.signUpEmail(signUpInput);
 
-    const signUpPayload = await signUpRes.json().catch(() => null);
-    if (!signUpRes.ok) {
-      console.error("BETTER_AUTH_SIGNUP_FAILED:", signUpRes.status, signUpPayload);
-      return res.status(signUpRes.status || 400).json({
-        success: false,
-        message: signUpPayload?.message || "Failed to create user",
-      });
+    let signUpPayload: AuthSignUpPayload | null = null;
+    if (isWebResponseLike(signUpResult)) {
+      const setCookie = signUpResult.headers.get("set-cookie");
+      if (setCookie) {
+        res.setHeader("Set-Cookie", setCookie);
+      }
+      signUpPayload = (await signUpResult.json().catch(() => null)) as AuthSignUpPayload | null;
+      if (!signUpResult.ok) {
+        console.error("BETTER_AUTH_SIGNUP_FAILED:", signUpResult.status, signUpPayload);
+        return res.status(signUpResult.status || 400).json({
+          success: false,
+          message: signUpPayload?.message || "Failed to create user",
+        });
+      }
+    } else {
+      signUpPayload = signUpResult as AuthSignUpPayload | null;
+      if (!signUpPayload?.user) {
+        console.error("BETTER_AUTH_SIGNUP_FAILED:", signUpPayload);
+        return res.status(400).json({
+          success: false,
+          message: signUpPayload?.message || "Failed to create user",
+        });
+      }
     }
 
     const authUserId = signUpPayload?.user?.id || "";
@@ -223,12 +271,12 @@ export async function loginUser(req: Request, res: Response) {
       });
     }
 
-    const profile = await User.findOne({ email: normalizedEmail }).lean();
+    const profile = (await User.findOne({ email: normalizedEmail }).lean()) as LeanUserProfile | null;
     const photoUrl = await resolvePhotoUrl(
       profile?.photoUrl,
       normalizedEmail,
       profile?.authUserId || payload?.user?.id,
-      payload?.user?.image
+      payload?.user?.image ?? undefined
     );
 
     return res.status(200).json({
@@ -265,12 +313,12 @@ export async function getCurrentSession(req: Request, res: Response) {
       return res.status(403).json({ success: false, user: null, message: "Account is blocked." });
     }
 
-    const profile = await User.findOne({ email }).lean();
+    const profile = (await User.findOne({ email }).lean()) as LeanUserProfile | null;
     const photoUrl = await resolvePhotoUrl(
       profile?.photoUrl,
       email,
       profile?.authUserId || session.user.id,
-      session.user.image
+      session.user.image ?? undefined
     );
 
     return res.status(200).json({
@@ -318,15 +366,15 @@ export async function getUserProfileById(req: Request, res: Response) {
       ? { $or: [{ _id: rawId }, { authUserId: rawId }] }
       : { authUserId: rawId };
 
-    let profile = await User.findOne(idFilter).lean();
+    let profile = (await User.findOne(idFilter).lean()) as LeanUserProfile | null;
 
     if (!profile) {
       const safeStore = escapeRegex(rawId);
-      profile = await User.findOne({
+      profile = (await User.findOne({
         storeName: { $regex: `^${safeStore}$`, $options: "i" },
       })
         .sort({ role: -1 })
-        .lean();
+        .lean()) as LeanUserProfile | null;
     }
 
     if (!profile) {
@@ -366,11 +414,11 @@ export async function getManagerByStoreName(req: Request, res: Response) {
     }
 
     const safe = escapeRegex(storeName);
-    const manager = await User.findOne({
+    const manager = (await User.findOne({
       storeName: { $regex: `^${safe}$`, $options: "i" },
     })
       .sort({ role: -1 })
-      .lean();
+      .lean()) as LeanUserProfile | null;
 
     if (!manager) {
       return res.status(404).json({ success: false, message: "Store profile not found." });
@@ -429,14 +477,14 @@ export async function updateUserProfile(req: Request, res: Response) {
     }
 
     const email = session.user.email.toLowerCase();
-    const updated = await User.findOneAndUpdate(
+    const updated = (await User.findOneAndUpdate(
       { email },
       {
         $setOnInsert: { email, role: "customer", isActive: true },
         $set: { ...updates, authUserId: session.user.id },
       },
       { upsert: true, new: true }
-    ).lean();
+    ).lean()) as LeanUserProfile | null;
 
     const db = mongoose.connection.db;
     if (db && Object.keys(authUpdates).length > 1) {
